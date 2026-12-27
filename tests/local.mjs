@@ -127,7 +127,6 @@ const VARIANTS = process.env.VARIANTS?.split(",") ??
   (!h264 ? ["webm-vp9"] : QUICK ? ["webm-opus"] : ["webm-opus", "mp4-aac"]);
 console.log(`browser ${await browser.version()}, H.264 ${h264 ? "yes" : "no"}, media ${SET}, pages ${VARIANTS.join(", ")}`);
 
-let memoryOneTab = null;
 for (const variant of VARIANTS) {
   const tag = `${SET}/${variant}`;
   source = audioFile(variant);
@@ -138,7 +137,6 @@ for (const variant of VARIANTS) {
     const first = await frameState(page);
     const { ms, state } = await timeUntilOn(page, "first audio");
     const a = await listen(page, `${variant}-start`, 25);
-    memoryOneTab ??= memoryOfBrowser(browser);
     const timing = state.timings[0];
     report.record(`${tag} starts automatically, original never heard`,
       first.originalGain === 0 && state.status === "on" && state.buttonState === "active" && good(a), {
@@ -795,23 +793,25 @@ await step("two tabs share one model", async () => {
   source = audioFile(BASE);
   const first = await open(BASE);
   await play(first);
-  await timeUntilOn(first, "first tab");
+  await settled(first, "first tab with the next chunk ready");
+  const memoryOneTab = memoryOfBrowser(browser);
   const second = await open(BASE);
   await seek(second, 60);
+  const start = performance.now();
   await play(second);
-  const { ms, state } = await timeUntilOn(second, "second tab");
-  // A video still buffering after the seek is not held yet, and shows "on" before its audio.
-  await settled(second, "second tab with the next chunk ready");
+  // The button can show "on" before the seek has data or the model has reported.
+  const state = await settled(second, "second tab with the next chunk ready");
+  const bufferedMs = Math.round(performance.now() - start);
   await sleep(8000);
   const memory = memoryOfBrowser(browser);
+  // Check both tabs together, before the blocking audio analysis.
+  const [model1, model2] = await Promise.all([modelOf(first), modelOf(second)]);
   const a1 = analyze(await dump(first, 7), "tab-1", { source });
   const a2 = analyze(await dump(second, 7), "tab-2", { source });
-  // One shared worker holds the model for both tabs.
-  const [model1, model2] = [await modelOf(first), await modelOf(second)];
   const shared = !!model1 && model1.id === model2?.id && model1.clients >= 2;
-  report.record("two tabs share one model", shared && state.model && good(a1) && good(a2) &&
-    (!memoryOneTab || memory.extension_mb - memoryOneTab.extension_mb < 250), {
-    model_shared: shared, model_clients: model1?.clients ?? null, second_tab_audio_ms: ms, memory_one_tab: memoryOneTab, memory_two_tabs: memory,
+  report.record("two tabs share one model", shared && isOn(state) && state.model && good(a1) && good(a2) &&
+    memory.extension_mb - memoryOneTab.extension_mb < 250, {
+    model_shared: shared, model_clients: model1?.clients ?? null, second_tab_buffered_ms: bufferedMs, memory_one_tab: memoryOneTab, memory_two_tabs: memory,
     tab1_media_env_corr: a1.media_env_corr, tab2_media_env_corr: a2.media_env_corr,
   });
   await first.close();
