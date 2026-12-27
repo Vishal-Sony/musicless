@@ -204,7 +204,9 @@ observations. For each scenario and candidate, it reports the median of
 candidate-minus-baseline differences from pairs where both first attempts
 passed, alongside sample counts and the total planned pairs. The command
 exits with status 1 when any arm exhausts its attempts without a pass.
-`--timeout-ms` controls the playback phase timeout. Reports default to
+`--timeout-ms` limits each playback phase. For startup, the clock runs
+from the button click to the first processed audio sample, even if the
+test reads the result later. Reports default to
 `.work/results/bench-<time>.json`, or pass `--out FILE`.
 
 ## Local interface

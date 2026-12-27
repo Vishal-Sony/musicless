@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planPairs, summarize } from "../bench-summary.mjs";
+import { planPairs, startupTimedOut, summarize } from "../bench-summary.mjs";
+
+test("startup uses the click and first sound even when the poll is late", () => {
+  const late = (firstProcessedAudioMs) =>
+    startupTimedOut({ startup: { firstProcessedAudioMs }, elapsedMs: 3300 }, 2900);
+  assert.equal(late(3198), true);
+  assert.equal(late(null), true);
+  assert.equal(late(2900), false);
+  assert.equal(late(2500), false);
+});
 
 test("each scenario pairs all builds and rotates run order", () => {
   const scenarios = [{ name: "first" }, { name: "second" }];

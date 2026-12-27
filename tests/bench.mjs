@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSyn
 import { cpus, release } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { planPairs, summarize } from "./bench-summary.mjs";
+import { planPairs, startupTimedOut, summarize } from "./bench-summary.mjs";
 import { chromePath, clickButton, debugRequest, FIREFOX, launch, newPage, sleep, until, WORK } from "./harness.mjs";
 import { serve } from "./serve.mjs";
 
@@ -107,6 +107,9 @@ async function runAttempt(build, scenario, origin, { headless, timeoutMs }, numb
     if (state?.status === "failed") throw new Error(`Musicless reported ${state.failure?.reason ?? "a failure"}`);
     if (state?.mediaError) throw new Error(`Media error ${state.mediaError.code}: ${state.mediaError.message}`);
     if (state?.ended) throw new Error("media ended");
+    if (stage === "startup" && state && startupTimedOut(state, timeoutMs)) {
+      throw new Error(`no processed audio within ${timeoutMs} ms of the click`);
+    }
   };
   const wait = async (ready) => {
     const deadline = performance.now() + timeoutMs;

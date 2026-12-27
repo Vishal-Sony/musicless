@@ -14,6 +14,11 @@ export function planPairs(scenarios, labels, rounds) {
   }))).flat();
 }
 
+// The page clock starts at the click. A late poll can still report on-time audio.
+export function startupTimedOut({ startup, elapsedMs }, timeoutMs) {
+  return (startup.firstProcessedAudioMs ?? elapsedMs) > timeoutMs;
+}
+
 function median(values) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
