@@ -230,6 +230,7 @@ export class Button {
 
   // What a click on the button does; the keyboard shortcut (main.js) does the same.
   activate() {
+    if (this.retired) return;
     const status = this.session.status;
     if (status === "setup") {
       this.leftAt = this.video.currentTime;

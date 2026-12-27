@@ -587,7 +587,23 @@ try {
       await shortcut();
       await sleep(700);
       assert.equal((await frameState(videoPage)).status, "off", "the shortcut must not act while typing");
-      return { toggledOn: true, toggledOff: true, ignoredWhileTyping: true };
+      // The first player stays in the document when a second one scrolls into view.
+      await videoPage.evaluate(() => {
+        document.activeElement.blur();
+        document.querySelector("video").pause();
+        const first = document.querySelector(".player");
+        first.style.cssText = "position:fixed;top:-600px";
+        const second = document.createElement("div");
+        second.id = "second";
+        second.className = "player";
+        second.append(document.createElement("video"));
+        document.body.append(second);
+      });
+      await videoPage.waitForSelector('#second .musicless-btn[aria-pressed="false"]');
+      await shortcut();
+      await videoPage.waitForSelector('#second .musicless-btn[aria-pressed="true"]', { timeout: 3000 });
+      assert.equal(await videoPage.$eval(".player .musicless-btn", el => el.getAttribute("aria-pressed")), "false", "the offscreen video stays off");
+      return { toggledOn: true, toggledOff: true, ignoredWhileTyping: true, visibleTarget: true };
     } finally {
       await videoPage.close();
       await setSettings(browser, extensionId, { autoStart: true });
