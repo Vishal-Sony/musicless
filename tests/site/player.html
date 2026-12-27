@@ -126,11 +126,17 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       mediaSource.endOfStream();
     }
   }
-  let pumping = false;
+  let pumping = null;
   async function pumpAll() {
     if (pumping) return;
-    pumping = true;
-    try { await Promise.all(tracks.map(pump)); } finally { pumping = false; }
+    const run = Promise.all(tracks.map(pump));
+    pumping = run;
+    try {
+      await run;
+    } finally {
+      // A seek can start a new run before the previous one finishes.
+      if (pumping === run) pumping = null;
+    }
   }
   session.onSeeking = async () => {
     const t = video.currentTime;
@@ -140,7 +146,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       if (mediaSource.readyState === "open") track.sb.abort();
       track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= t + 0.001));
     }
-    pumping = false;
+    pumping = null;
     pumpAll();
   };
   video.addEventListener("seeking", session.onSeeking);
@@ -156,7 +162,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       await idle(track.sb);
       track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= t + 1));
     }
-    setTimeout(() => { session.starved = false; pumping = false; pumpAll(); }, ms);
+    setTimeout(() => { session.starved = false; pumping = null; pumpAll(); }, ms);
   };
   // Another language: drop the audio buffered from the playhead on and append
   // the other track's from the segment at the playhead.
@@ -173,7 +179,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
     track.segments = replacement.segments;
     await append(track.sb, new Uint8Array(await (await fetch(otherBase + replacement.init)).arrayBuffer()));
     track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= video.currentTime + 0.001));
-    pumping = false;
+    pumping = null;
     pumpAll();
   };
   session.timer = setInterval(pumpAll, 500);
