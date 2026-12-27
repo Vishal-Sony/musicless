@@ -57,10 +57,28 @@ bridge, and the separation as shipped: `model.js` on the bundled ONNX Runtime,
 which must agree with `reference.py` (the same separation in Python) to 60 dB,
 and must keep a synthetic voice (SDR of at least 14 dB) while removing music
 heard on its own (to -60 dB or less). The second check catches what parity
-cannot: a setting or a retrained model that moves both sides. Its limits are
-this build's numbers less a margin; a change that misses them needs listening
-before the limits move. The media fixtures in `tests/unit/fixtures` are
-generated audio (`make-fixtures.sh`).
+cannot: a setting or a retrained model that moves both sides. A third holds
+the documented weak spot, quiet music under speech: each window's own span
+(11.8 s, up to the next window's start, so the model sees silence in its last
+46 ms) of the same 24 s voice, with the music 20 and 30 dB below it by energy over the
+window and both channels (not by peak, as `synth.py --music-db` sets it). The
+music is put through the mix's masks to measure how much of it is kept where
+the voice is speaking (within 20 dB of its loud frames), so pauses give no
+credit. This build:
+
+| Window | Music below | Voice SDR | Minimum voice SDR | Music kept | Maximum music kept |
+| ------ | ----------- | --------- | ----------------- | ---------- | ------------------ |
+| 0      | 20 dB       | 22.75 dB  | 22 dB             | -6.59 dB   | -6 dB              |
+| 0      | 30 dB       | 28.36 dB  | 27.5 dB           | -2.07 dB   | -1.5 dB            |
+| 1      | 20 dB       | 19.98 dB  | 19 dB             | -3.95 dB   | -3.5 dB            |
+| 1      | 30 dB       | 24.28 dB  | 23.5 dB           | -1.30 dB   | -0.8 dB            |
+
+Showing the model its input 6 dB quieter, in `grid.js` and `reference.py`
+alike, passes the first two checks but keeps more music in every window here.
+The limits are this build's numbers less a margin; a change that misses them
+needs listening before the limits move.
+
+The media fixtures in `tests/unit/fixtures` are generated audio (`make-fixtures.sh`).
 
 ## Test media
 
@@ -141,13 +159,14 @@ node interface.mjs                  # optional argument: /path/to/test-media
 Focused checks in a real browser, using local media and no live YouTube: returning
 from setup while the video is muted, leaving replacement documents alone
 (including after Back/Forward-cache restoration), reloading only the requesting
-frame of an embedded player,
-recovery-dialog keyboard focus, tooltip dismissal, stable Shorts button
-placement and the inline glyph in forced-colors mode. The player UI checks
-use the real Button module with a fixture Session; the return checks install
-the extension and play synthetic media. The Session unit tests also cover
-retrying a failure in place. `PORT` can select a local port; this suite chooses
-a free one by default.
+frame of an embedded player, recovery-dialog keyboard focus, tooltip dismissal,
+stable Shorts button placement and the inline glyph in forced-colors mode.
+The corner fixtures cover both directions for a hover preview and a regular
+player, real clicks, and clearing corner offsets when the button moves into
+native controls. The player UI checks use the real Button module with a fixture
+Session. The return checks install the extension and play synthetic media.
+The Session unit tests also cover retrying a failure in place. Set `PORT` to
+choose a local port, or let the suite choose a free one.
 
 ## YouTube
 
