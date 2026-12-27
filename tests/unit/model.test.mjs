@@ -3,9 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { load } from "./sandbox.mjs";
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 5)); // the queue lets messages in first
-
-test("a waiting job runs at the priority it was moved to", async () => {
+test("a waiting job runs at the priority it was moved to", { timeout: 10000 }, async (t) => {
   const order = [];
   const finish = [];
   const ort = {
@@ -18,14 +16,12 @@ test("a waiting job runs at the priority it was moved to", async () => {
   const model = createModel();
   const signals = [1, 2, 3].map(() => new AbortController().signal);
   const runs = [[1, 0], [2, 3], [3, 4]].map(([id, priority], i) => model.run({ id }, priority, signals[i]));
-  await settle();
-  assert.deepEqual(order, [1]);
+  await t.waitFor(() => assert.deepEqual(order, [1]));
   model.prioritize(signals[2], 0); // its video seeked onto it
   finish.shift()();
-  await settle();
-  assert.deepEqual(order, [1, 3]);
+  await t.waitFor(() => assert.deepEqual(order, [1, 3]));
   finish.shift()();
-  await settle();
+  await t.waitFor(() => assert.equal(order.length, 3));
   finish.shift()();
   await Promise.all(runs);
   assert.deepEqual(order, [1, 3, 2]);

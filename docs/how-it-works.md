@@ -116,9 +116,10 @@ video is also held while the browser keeps Musicless's sound from playing (no
 click on the page yet, or the audio device was taken away), until a click lets
 it play.
 
-Each video asks for the chunk at its playhead and the three after it, and keeps
-the five before it, so going back up to about a minute plays at once, without
-separating it again. It holds at most ten chunks of 4 MiB each.
+Each video asks for the chunk at its playhead and the next four. It also
+keeps the previous four chunks if available, so a jump in either direction
+can reuse audio already separated. The video holds at most ten chunks of
+4 MiB each.
 
 Chunks are separated in order of distance from each video's playhead, so the
 chunk a playing video needs comes before look-ahead work in any tab. After a
