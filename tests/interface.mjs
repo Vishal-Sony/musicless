@@ -502,6 +502,33 @@ try {
     return { shorts: state, watch };
   });
 
+  await step("the loading spinner replaces the shortcut note without overlap", async () => {
+    await playerUI(page);
+    const states = await page.evaluate(() => {
+      const { host, control, session } = ui;
+      host.classList.add("ytp-delhi-modern");
+      const center = () => ({ note: !!host.querySelector(".musicless-bezel"), notice: !control.notice.hidden });
+      session.on = true;
+      session.status = "starting";
+      control.render();
+      control.flash();
+      const initial = center();
+      control.workingSince -= 1000; // Reach the spinner delay while the note is still in the DOM.
+      control.render();
+      const loading = center();
+      control.flash();
+      const stillLoading = center();
+      session.status = "on";
+      control.render();
+      return { initial, loading, stillLoading, ready: center() };
+    });
+    assert.deepEqual(states.initial, { note: true, notice: false });
+    assert.deepEqual(states.loading, { note: false, notice: true });
+    assert.deepEqual(states.stillLoading, states.loading);
+    assert.deepEqual(states.ready, { note: false, notice: false });
+    return states;
+  });
+
   await step("the welcome instruction's glyph stays visible in forced colors", async () => {
     await setSettings(browser, extensionId, { consented: true });
     await gotoExtensionPage(page, extensionId, "welcome.html");

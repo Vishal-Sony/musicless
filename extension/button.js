@@ -250,7 +250,7 @@ export class Button {
   // each time, so a quick second press starts the fade again.
   flash() {
     this.bezel?.remove();
-    if (!this.host || reelOf(this.host) || this.session.failure || this.session.status === "setup") return;
+    if (!this.host || reelOf(this.host) || !this.notice.hidden || this.session.failure || this.session.status === "setup") return;
     const bezel = html("div", { className: "musicless-bezel" }, glyph());
     bezel.setAttribute("aria-hidden", "true");
     bezel.dataset.on = String(this.session.on);
@@ -340,7 +340,11 @@ export class Button {
     if (this.notice.dataset.words !== words) this.notice.dataset.words = words;
     const blocked = state === "attention";
     const show = (working || blocked) && !!this.host;
-    if (this.notice.hidden === show) this.notice.hidden = !show;
+    if (this.notice.hidden === show) {
+      // The spinner or Play button takes the shortcut note's place in the center.
+      if (show) this.bezel?.remove();
+      this.notice.hidden = !show;
+    }
     // Where the player has YouTube's spinner, the wait shows that one (the one
     // it shows while loading, so the two never differ); ours is for other
     // players, and for anyone who asks for less motion (it stands still).
