@@ -25,6 +25,7 @@ Build the sets as described below.
 | YouTube markup or extension loading | `node controls.mjs` or `node loader.mjs`, plus local checks |
 | Memory lifetime or buffer retention | `MEDIA_SET=synth node memory.mjs` and `node soak.mjs` |
 | Firefox only (an update or removal, the leash) | `FIREFOX=<path> MEDIA_SET=synth QUICK=1 node local.mjs` |
+| Safari only (`safari/`, `safari-silence.js`, WebKit paths) | `npm run unit`, `../scripts/package-safari.sh`, and manual Mac/iPhone/iPad TestFlight pass (see [release.md](release.md#8-apple-app-store-safari-for-mac-iphone-and-ipad)) |
 
 `CHROME=/path/to/browser` selects Chrome, Edge, Brave or Chromium. Set
 `MUSICLESS_NO_SANDBOX=1` for portable browsers or containers that cannot run
@@ -56,10 +57,28 @@ bridge, and the separation as shipped: `model.js` on the bundled ONNX Runtime,
 which must agree with `reference.py` (the same separation in Python) to 60 dB,
 and must keep a synthetic voice (SDR of at least 14 dB) while removing music
 heard on its own (to -60 dB or less). The second check catches what parity
-cannot: a setting or a retrained model that moves both sides. Its limits are
-this build's numbers less a margin; a change that misses them needs listening
-before the limits move. The media fixtures in `tests/unit/fixtures` are
-generated audio (`make-fixtures.sh`).
+cannot: a setting or a retrained model that moves both sides. A third holds
+the documented weak spot, quiet music under speech: each window's own span
+(11.8 s, up to the next window's start, so the model sees silence in its last
+46 ms) of the same 24 s voice, with the music 20 and 30 dB below it by energy over the
+window and both channels (not by peak, as `synth.py --music-db` sets it). The
+music is put through the mix's masks to measure how much of it is kept where
+the voice is speaking (within 20 dB of its loud frames), so pauses give no
+credit. This build:
+
+| Window | Music below | Voice SDR | Minimum voice SDR | Music kept | Maximum music kept |
+| ------ | ----------- | --------- | ----------------- | ---------- | ------------------ |
+| 0      | 20 dB       | 22.75 dB  | 22 dB             | -6.59 dB   | -6 dB              |
+| 0      | 30 dB       | 28.36 dB  | 27.5 dB           | -2.07 dB   | -1.5 dB            |
+| 1      | 20 dB       | 19.98 dB  | 19 dB             | -3.95 dB   | -3.5 dB            |
+| 1      | 30 dB       | 24.28 dB  | 23.5 dB           | -1.30 dB   | -0.8 dB            |
+
+Showing the model its input 6 dB quieter, in `grid.js` and `reference.py`
+alike, passes the first two checks but keeps more music in every window here.
+The limits are this build's numbers less a margin; a change that misses them
+needs listening before the limits move.
+
+The media fixtures in `tests/unit/fixtures` are generated audio (`make-fixtures.sh`).
 
 ## Test media
 
@@ -97,18 +116,19 @@ each block was heard) and output while the video is silent. Its offline
 references are cached next to the media, keyed by the model and
 `reference.py`, so the first run after either changes is slower.
 
-It covers starting by itself, seeking, stalls, pausing (including during a
-hold), speed changes, volume, fullscreen, the button, the next video in the
-same player, three minutes of continuous play, preparing before play, muted
-videos, the setting, the words of a video's first wait, consent through the
-real controls (the first-run page by keyboard, the popup's button, the Arabic
-page, and Back to the video from a video's button), failure recovery (Reload
-page and Play original sound; only Play original sound where nothing
-can help; a closed dialog coming back on play), two tabs sharing one model,
-capture memory on a long stream, a paused video releasing the model, the
-browser's real autoplay policy, and the extension being updated and then
-removed while a video plays (Chrome fails closed; Firefox carries on with the
-new copy, and reloads the page once Musicless is gone). In Firefox the update
+It covers starting by itself, seeking (into new audio, into the chunks kept
+ahead of and behind the playhead, and quick seeks one after another), stalls,
+pausing (including during a hold), speed changes, volume, fullscreen, the
+button, the next video in the same player, three minutes of continuous play,
+preparing before play, muted videos, the setting, the words of a video's first
+wait, consent through the real controls (the first-run page by keyboard, the
+popup's button, the Arabic page, and Back to the video from a video's button),
+failure recovery (Reload page and Play original sound; only Play original
+sound where nothing can help; a closed dialog coming back on play), two tabs
+sharing one model, capture memory on a long stream, a paused video releasing
+the model, the browser's real autoplay policy, and the extension being updated
+and then removed while a video plays (Chrome fails closed; Firefox carries on
+with the new copy, and reloads the page once Musicless is gone). In Firefox the update
 is also tried with Musicless off for the video, with automatic removal off,
 and while Musicless holds the video for the user. Each time, the stopped copy
 must be silent within a second of the new one starting, and the new one must
@@ -130,6 +150,84 @@ sync holds. (The whole browser grows slowly while playing a long Media Source
 stream, by about as much without Musicless: 61 MB with Musicless off against 80 MB
 with it on over the same 12 minutes.)
 
+## Paired browser benchmark
+
+Compare two to four built extension directories on the same local Media
+Source fixtures. Use an extension folder from a worktree or an unpacked
+Musicless package with its JavaScript sources, model and runtime. The benchmark
+installs a disposable copy of each build and rebuilds its content script with
+the harness's diagnostics. The first build is the baseline.
+
+```sh
+cd tests
+.venv/bin/python build_media.py synthetic .work/media/synth 60
+node bench.mjs --build baseline=/path/to/baseline/extension \
+  --build candidate=/path/to/candidate/extension --rounds 2
+```
+
+The default plays generated VP9/Opus media, clicks the Musicless button
+after one second of original playback, then seeks to 12, 42 and 8 seconds.
+The player buffers 30 seconds ahead, so the script exercises seeks both
+within and beyond the initial buffer and finishes with six seconds of
+media advance after the final seek. For a smoke check, pass the same directory
+under both labels. Use a multiple of two, six or four rounds for two, three
+or four builds, respectively, to balance each build's position and its
+immediate predecessor within the round. To measure the individual and
+combined effects of two changes, pass the baseline, each change on its own
+and the combined build in one run. The attempts run sequentially,
+each in a fresh browser profile with automatic removal off. Musicless is
+enabled through the player button. Use `CHROME` or `FIREFOX` to pick the browser,
+and `--headed` to show its window.
+
+To compare other local fixtures or seek positions, pass `--manifest FILE`
+and, if needed, `--media-dir DIR`. The manifest is a JSON array like this.
+
+```json
+[
+  {
+    "name": "aac-forward-then-back",
+    "media": "synth",
+    "variant": "mp4-aac",
+    "seeks": [10, 38, 6],
+    "playSeconds": 6,
+    "aheadSeconds": 30,
+    "playbackRate": 2
+  }
+]
+```
+
+`media` and `variant` select the fixture's `<media>/<variant>/player.json`.
+Use a segmented Media Source variant with an audio track. Seek positions,
+`playSeconds` and `aheadSeconds` are in seconds. `playbackRate` defaults to 1
+and accepts values from 0.25 to 2. An empty `seeks` array
+measures startup and play-through alone. The fixture must have enough media
+beyond each target to finish the script. Use `youtube.mjs` for live YouTube
+checks.
+
+The JSON report records build and media fingerprints, run order, and each
+attempt's observations. The audio clock measures the first output sample
+at or above −60 dBFS on the recorder's mono mix after the trusted click.
+For seeks, it measures after the `seeked` event and a 40 ms guard for the
+outgoing audio fade. The resulting times estimate rendering at the audio
+graph. Playback resume measures 80 ms of media advance after processed audio
+returns, so a picture that moves briefly before a hold is not counted as resumed. Hold intervals come from Musicless pausing and releasing
+playback. A hold still in progress at the end of an attempt has a null end
+and a duration through the last observation. Per-window worker timings
+appear when the build emits them. Use content with audible processed output
+near the scripted positions so deliberate silence does not dominate the
+onset measurements.
+
+`--retries N` repeats failed arms in fresh profiles after every build in the
+pair has had its first attempt. The report keeps failed attempts and partial
+observations. For each scenario and candidate, it reports the median of
+candidate-minus-baseline differences from pairs where both first attempts
+passed, alongside sample counts and the total planned pairs. The command
+exits with status 1 when any arm exhausts its attempts without a pass.
+`--timeout-ms` limits each playback phase. For startup, the clock runs
+from the button click to the first processed audio sample, even if the
+test reads the result later. Reports default to
+`.work/results/bench-<time>.json`, or pass `--out FILE`.
+
 ## Local interface
 
 ```sh
@@ -139,13 +237,14 @@ node interface.mjs                  # optional argument: /path/to/test-media
 Focused checks in a real browser, using local media and no live YouTube: returning
 from setup while the video is muted, leaving replacement documents alone
 (including after Back/Forward-cache restoration), reloading only the requesting
-frame of an embedded player,
-recovery-dialog keyboard focus, tooltip dismissal, stable Shorts button
-placement and the inline glyph in forced-colors mode. The player UI checks
-use the real Button module with a fixture Session; the return checks install
-the extension and play synthetic media. The Session unit tests also cover
-retrying a failure in place. `PORT` can select a local port; this suite chooses
-a free one by default.
+frame of an embedded player, recovery-dialog keyboard focus, tooltip dismissal,
+stable Shorts button placement and the inline glyph in forced-colors mode.
+The corner fixtures cover both directions for a hover preview and a regular
+player, real clicks, and clearing corner offsets when the button moves into
+native controls. The player UI checks use the real Button module with a fixture
+Session. The return checks install the extension and play synthetic media.
+The Session unit tests also cover retrying a failure in place. Set `PORT` to
+choose a local port, or let the suite choose a free one.
 
 ## YouTube
 
@@ -191,6 +290,32 @@ bar when YouTube wraps its captions button, on Shorts it joins the
 Short's own buttons, and in an embedded player it joins the top row of
 buttons. Run it after YouTube changes its player. (The local test page has no
 YouTube controls, so `local.mjs` covers the corner button instead.)
+
+## Compare two website builds
+
+Build each checkout with `npm run build:landing`. Start its local preview on
+a separate port, then pass the English audio-tool URLs and the same MP3 or
+M4A files to the paired Chrome benchmark:
+
+```sh
+# In the baseline checkout
+PORT=8840 npm run preview:landing
+# In the candidate checkout
+PORT=8842 npm run preview:landing
+# In the checkout with the benchmark
+node tests/landing-benchmark.mjs 'http://127.0.0.1:8840/en/#files' \
+  'http://127.0.0.1:8842/en/#files' ./speech.m4a ./speech-over-music.mp3
+```
+
+The benchmark alternates the build order and reports one JSON record per
+attempt. For each file, both builds start with empty browser storage. A second
+attempt in the same context measures reuse from the cache. `BENCH_ROUNDS`
+sets the number of pairs (default 2), and `BENCH_WARM=0` runs cold attempts
+only. The time to first output comes from the first positive processing
+progress after the worker receives the run request. The model request list
+contains the response's declared byte size when available. Use it to check
+whether the separator was requested, and use the landing test suite to
+check the output for leaked music.
 
 ## Android playback
 

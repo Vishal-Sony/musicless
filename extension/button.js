@@ -86,11 +86,11 @@ const trusted = (handler) => (event) => {
   event.preventDefault();
   if (event.isTrusted) handler(event);
 };
-// Keep the player from treating clicks on our controls as clicks on the video
-// (play/pause, double-click fullscreen).
+// Keep the player from treating clicks or taps on our controls as clicks on the
+// video (play/pause, double-click fullscreen, mobile YouTube touch overlays).
 function keepPointer(element, ...more) {
-  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", ...more]) {
-    element.addEventListener(type, (event) => event.stopPropagation());
+  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "dblclick", ...more]) {
+    element.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
   }
 }
 // Keys meant for our controls must not reach the player's shortcuts (Space on
@@ -121,9 +121,11 @@ const reelOf = (host) => host?.closest("ytd-reel-video-renderer, ytd-reel-video-
 function placement(host) {
   const reel = reelOf(host);
   if (reel) {
-    // Mobile Shorts put their actions in a rail beside the video.
-    const row = reel.querySelector(reel.localName === "shorts-video"
-      ? "reel-action-bar-view-model" : "ytd-shorts-player-controls #right-controls");
+    // Mobile Shorts put their actions in a rail beside the video; desktop Shorts
+    // prefer #right-controls over the unified action bar.
+    const row = reel.localName === "shorts-video"
+      ? reel.querySelector("reel-action-bar-view-model")
+      : reel.querySelector("#right-controls") ?? reel.querySelector("reel-action-bar-view-model");
     return row ? { row, before: row.firstElementChild, place: "top" } : null;
   }
   const right = host.querySelector(".ytp-right-controls");
@@ -182,6 +184,7 @@ export class Button {
     this.workingSince = null;
     this.source = null; // the video (its source URL) the first wait belongs to
     this.played = false; // its music has been removed at least once
+    this.leftAt = 0; // where the video was when its button opened setup
     this.host = null;
     this.marked = null; // [player, class]: YouTube's spinner shown for our wait, or hidden under the play button
     this.unseen = null; // YouTube's spinner, if it did not show when marked: ours is drawn instead
@@ -190,6 +193,8 @@ export class Button {
     this.el.setAttribute("aria-keyshortcuts", SHORTCUT);
     keepPointer(this.el);
     keepKeys(this.el);
+    // A mouse click does not take the keyboard: Space still pauses the video.
+    this.el.addEventListener("mousedown", (event) => event.preventDefault());
     this.el.addEventListener("click", trusted(() => this.activate()));
     // A play attempt while a failure waits for the user's choice (the dialog
     // was closed) brings the choice back. Our own hold re-pauses the video, so
@@ -226,8 +231,10 @@ export class Button {
   // What a click on the button does; the keyboard shortcut (main.js) does the same.
   activate() {
     const status = this.session.status;
-    if (status === "setup") openWelcome();
-    else if (this.session.failure) this.openRecovery({ focus: true });
+    if (status === "setup") {
+      this.leftAt = this.video.currentTime;
+      openWelcome();
+    } else if (this.session.failure) this.openRecovery({ focus: true });
     else if (status === "blocked") {
       // What the tooltip says, "Restore original sound"; the click also lets
       // the page play sound, so the music is heard. The play button in the
@@ -447,8 +454,8 @@ export class Button {
   action(name, handler) {
     const button = html("button", { type: "button", className: "musicless-dialog__action" });
     button.dataset.action = name;
-    button.addEventListener("click", trusted(() => {
-      if (shown(this.el)) this.el.focus();
+    button.addEventListener("click", trusted((event) => {
+      if (event.detail === 0 && shown(this.el)) this.el.focus(); // chosen with the keyboard
       handler();
     }));
     return button;
@@ -473,6 +480,8 @@ export class Button {
     this.recovery.remove();
     this.scrim.remove();
     this.recovery.style.cssText = "";
+    this.scrim.style.cssText = "";
+    this.scrim.classList.remove("musicless-scrim--floating");
     this.follow(false);
   }
 
@@ -485,32 +494,58 @@ export class Button {
   }
 
   // The dialog sits in the middle of the player. A player too small to hold
-  // the button gets it over the video instead, on document.body (or the
-  // fullscreen element), where the player cannot clip it.
+  // the button — or mobile YouTube (watch, Shorts, embeds), where sibling touch
+  // overlays and capture handlers sit above the player — floats it on
+  // document.body (or the fullscreen element) in the root stacking context instead.
   positionPanel() {
     if (this.recovery.hidden) return;
     const focused = this.recovery.contains(document.activeElement) ? document.activeElement : null;
-    // Mobile Shorts place their touch overlay above the video player.
-    const player = this.overlayHost();
+    const mobile = Boolean(this.mobileContainer());
+    const player = mobile ? null : this.host;
     if (player) {
       if (this.recovery.parentElement !== player) {
         player.append(this.scrim, this.recovery);
         focused?.focus(); // moving it blurs whatever is focused inside
       }
       this.recovery.classList.remove("musicless-dialog--floating");
-      this.recovery.style.left = this.recovery.style.top = "";
+      this.scrim.classList.remove("musicless-scrim--floating");
+      this.recovery.style.cssText = "";
+      this.scrim.style.cssText = "";
       this.follow(false);
       return;
     }
     const layer = document.fullscreenElement ?? document.body;
-    if (this.recovery.parentElement !== layer) {
+    if (mobile) {
+      if (this.scrim.parentElement !== layer || this.recovery.parentElement !== layer) {
+        layer.append(this.scrim, this.recovery);
+        focused?.focus();
+      }
+    } else {
       this.scrim.remove();
-      layer.appendChild(this.recovery);
-      focused?.focus();
+      if (this.recovery.parentElement !== layer) {
+        layer.appendChild(this.recovery);
+        focused?.focus();
+      }
     }
+    this.scrim.classList.toggle("musicless-scrim--floating", mobile);
+    if (!mobile) this.scrim.style.cssText = "";
     this.recovery.classList.add("musicless-dialog--floating");
     this.follow(true);
-    const rect = this.video.getBoundingClientRect();
+    // The player, if there is one: YouTube keeps the video above it until it starts.
+    const rect = (this.host ?? this.video).getBoundingClientRect();
+    const offscreen = rect.width < 1 || rect.height < 1 ||
+      rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth;
+    this.recovery.style.visibility = offscreen ? "hidden" : "";
+    if (mobile) {
+      this.scrim.style.visibility = offscreen ? "hidden" : "";
+      if (!offscreen) {
+        this.scrim.style.left = `${Math.round(rect.left)}px`;
+        this.scrim.style.top = `${Math.round(rect.top)}px`;
+        this.scrim.style.width = `${Math.round(rect.width)}px`;
+        this.scrim.style.height = `${Math.round(rect.height)}px`;
+      }
+    }
+    if (offscreen) return;
     const { offsetWidth: width, offsetHeight: height } = this.recovery;
     const left = rect.left + (rect.width - width) / 2;
     const top = rect.top + (rect.height - height) / 2;
@@ -520,11 +555,20 @@ export class Button {
 
   // ---- placement ----------------------------------------------------------
 
+  mobileContainer() {
+    return this.host?.closest("shorts-video") ??
+      (this.host?.id === "movie_player" ? this.host.closest("#player-container-id, #player:has(~ #player-controls)") : null);
+  }
+
   overlayHost() {
-    const shorts = this.host?.closest("shorts-video");
-    // A fullscreen player can be inside the Short. Keep its controls inside
-    // the fullscreen element, which the browser draws above the whole page.
-    if (shorts && (!document.fullscreenElement || document.fullscreenElement.contains(shorts))) return shorts;
+    const container = this.mobileContainer();
+    // Mobile Watch, Shorts and embeds place their touch overlay as a sibling above
+    // the video player. Keep controls inside any fullscreen element, which the
+    // browser draws above the whole page.
+    if (container && (!document.fullscreenElement || document.fullscreenElement.contains(container))) {
+      if (getComputedStyle(container).position === "static") container.style.position = "relative";
+      return container;
+    }
     return this.host;
   }
 
@@ -541,9 +585,11 @@ export class Button {
       this.el.classList.toggle("ytp-button", place === "ytp");
       this.el.dataset.place = place;
       const corner = place === "corner";
-      const rtl = corner && getComputedStyle(host).direction === "rtl";
-      this.el.style.left = rtl ? "8px" : "";
-      this.el.style.right = corner && !rtl ? "8px" : "";
+      // YouTube's hover preview puts mute and captions at the inline end.
+      const preview = host.id === "inline-preview-player";
+      const left = corner && getComputedStyle(host).direction === (preview ? "ltr" : "rtl");
+      this.el.style.left = left ? "8px" : "";
+      this.el.style.right = corner && !left ? "8px" : "";
       this.el.style.display = "";
     } else {
       this.el.remove();

@@ -16,7 +16,8 @@
 // of look-ahead), realm=frame (use another frame's MediaSource, which Musicless
 // cannot see), worker=1 (Media Source in a dedicated worker, attached through
 // srcObject), muted=1 (muted before the source loads), autoplay=1 (the page
-// starts playback itself, without a user gesture). A player.json with
+// starts playback itself, without a user gesture), start=<ms> (wait before
+// loading, as a site's player script takes a moment). A player.json with
 // "clearkey" plays ClearKey-encrypted media. window.switchAudio(media) moves
 // the audio to another media set's track at the playhead, like a player
 // switching to another language.
@@ -126,11 +127,17 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       mediaSource.endOfStream();
     }
   }
-  let pumping = false;
+  let pumping = null;
   async function pumpAll() {
     if (pumping) return;
-    pumping = true;
-    try { await Promise.all(tracks.map(pump)); } finally { pumping = false; }
+    const run = Promise.all(tracks.map(pump));
+    pumping = run;
+    try {
+      await run;
+    } finally {
+      // A seek can start a new run before the previous one finishes.
+      if (pumping === run) pumping = null;
+    }
   }
   session.onSeeking = async () => {
     const t = video.currentTime;
@@ -140,7 +147,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       if (mediaSource.readyState === "open") track.sb.abort();
       track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= t + 0.001));
     }
-    pumping = false;
+    pumping = null;
     pumpAll();
   };
   video.addEventListener("seeking", session.onSeeking);
@@ -156,7 +163,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
       await idle(track.sb);
       track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= t + 1));
     }
-    setTimeout(() => { session.starved = false; pumping = false; pumpAll(); }, ms);
+    setTimeout(() => { session.starved = false; pumping = null; pumpAll(); }, ms);
   };
   // Another language: drop the audio buffered from the playhead on and append
   // the other track's from the segment at the playhead.
@@ -173,7 +180,7 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
     track.segments = replacement.segments;
     await append(track.sb, new Uint8Array(await (await fetch(otherBase + replacement.init)).arrayBuffer()));
     track.next = Math.max(0, track.segments.findLastIndex((segment) => segment.start <= video.currentTime + 0.001));
-    pumping = false;
+    pumping = null;
     pumpAll();
   };
   session.timer = setInterval(pumpAll, 500);
@@ -182,7 +189,8 @@ async function load(media, variant, slice = 200_000, gapMs = 0) {
 }
 
 window.load = load;
-load(params.get("media"), params.get("variant"), Number(params.get("slice") || 200_000)).then(() => {
+(params.has("start") ? new Promise((resolve) => setTimeout(resolve, Number(params.get("start")))) : Promise.resolve())
+  .then(() => load(params.get("media"), params.get("variant"), Number(params.get("slice") || 200_000))).then(() => {
   if (params.get("autoplay") === "1") video.play().catch((error) => log(`autoplay refused: ${error.name}`));
 });
 </script>

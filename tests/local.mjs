@@ -13,6 +13,7 @@ import {
 } from "./harness.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { serve } from "./serve.mjs";
+import { chunkIndex } from "../extension/grid.js";
 
 const MEDIA = process.argv[2] ?? `${WORK}/media`;
 const SET = process.env.MEDIA_SET ?? "vlog";
@@ -126,7 +127,6 @@ const VARIANTS = process.env.VARIANTS?.split(",") ??
   (!h264 ? ["webm-vp9"] : QUICK ? ["webm-opus"] : ["webm-opus", "mp4-aac"]);
 console.log(`browser ${await browser.version()}, H.264 ${h264 ? "yes" : "no"}, media ${SET}, pages ${VARIANTS.join(", ")}`);
 
-let memoryOneTab = null;
 for (const variant of VARIANTS) {
   const tag = `${SET}/${variant}`;
   source = audioFile(variant);
@@ -137,7 +137,6 @@ for (const variant of VARIANTS) {
     const first = await frameState(page);
     const { ms, state } = await timeUntilOn(page, "first audio");
     const a = await listen(page, `${variant}-start`, 25);
-    memoryOneTab ??= memoryOfBrowser(browser);
     const timing = state.timings[0];
     report.record(`${tag} starts automatically, original never heard`,
       first.originalGain === 0 && state.status === "on" && state.buttonState === "active" && good(a), {
@@ -170,6 +169,29 @@ for (const variant of VARIANTS) {
     const { ms } = await timeUntilOn(page, "after seek back");
     const a = await listen(page, `${variant}-seek-back`, 15);
     report.record(`${tag} seek back`, good(a), { resume_ms: ms, ...a });
+  });
+
+  // Chunks ahead play at once, and so do the last few behind; after quick
+  // seeks one after another, the voice comes back at the last position.
+  await step(`${tag} seeks within the chunks kept, and scrubbing`, async () => {
+    await seek(page, 60);
+    await waitFor(page, (s) => (isOn(s) && s.chunks.includes(chunkIndex(100))) || s.status === "failed", { label: "look-ahead ready" });
+    await seek(page, 100);
+    const ahead = await timeUntilOn(page, "after a seek into the look-ahead");
+    await sleep(2000);
+    const before = (await frameState(page)).holds;
+    await seek(page, 64); // three chunks back
+    const back = await timeUntilOn(page, "after a seek three chunks back");
+    const holds = back.state.holds - before;
+    for (const t of [170, 30, 200]) {
+      await seek(page, t);
+      await sleep(300);
+    }
+    await seek(page, 125);
+    const scrub = await timeUntilOn(page, "after scrubbing");
+    const a = await listen(page, `${variant}-scrub`, 10);
+    report.record(`${tag} seeks within the chunks kept, and scrubbing`, ahead.ms < 1500 && back.ms < 1500 && holds === 0 && good(a),
+      { look_ahead_ms: ahead.ms, back_ms: back.ms, holds_going_back: holds, scrub_ms: scrub.ms, ...a });
   });
 
   await step(`${tag} network stall mid-play`, async () => {
@@ -570,7 +592,9 @@ await step("in Arabic the welcome page reads right to left, and turns Musicless 
 await step("turned on from a video's button, the first-run page goes back to it", async () => {
   await setSettings(browser, extensionId, { consented: false }); // no control turns it off again
   try {
-    const page = await open(BASE);
+    // Back reloads the page: a player starting at once could append cached audio
+    // before the content script says that Musicless is on.
+    const page = await open(BASE, "&start=300");
     await play(page);
     await sleep(3000);
     const tabs = await browser.pages();
@@ -583,7 +607,7 @@ await step("turned on from a video's button, the first-run page goes back to it"
     await page.evaluate(() => { window.notReloaded = true; });
     const reloaded = page.waitForNavigation({ timeout: 15000 }).then(() => true, () => false);
     const closed = closes(welcome, 8000);
-    await welcome.click("#back");
+    welcome.click("#back").catch(() => {}); // the page can close before the click returns
     const back = { open_youtube_hidden: instead, reloaded: await reloaded, page_closed: await closed };
     await page.waitForFunction("window.playerReady === true", { timeout: 30000 });
     const fresh = await page.evaluate(() => window.notReloaded !== true);
@@ -637,19 +661,27 @@ await step("the release build has no diagnostics, and a page cannot start its wo
 async function failsClosed(name, query, variant, expectReason) {
   await step(name, async () => {
     const page = await open(variant, query);
-    await play(page);
-    const state = await waitFor(page, (s) => s.status === "failed", { timeout: 20000, label: "failure" });
-    await sleep(1500);
-    const held = await videoState(page);
-    await chooseRecovery(page, "original");
-    await sleep(2500);
-    const after = await frameState(page);
-    const resumed = await videoState(page);
-    report.record(name,
-      state.failure.reason === expectReason && held.paused && !!state.panel && after.status === "off" && !resumed.paused &&
-        (after.originalGain === null || after.originalGain === 1),
-      { reason: state.failure.reason, message: state.panel, paused_while_failed: held.paused, plays_after_choice: !resumed.paused });
-    await page.close();
+    try {
+      await play(page);
+      const state = await waitFor(page, (s) => s.status === "failed", { timeout: 20000, label: "failure" });
+      await sleep(1500);
+      const held = await videoState(page);
+      await chooseRecovery(page, "original");
+      const playback = await page.waitForFunction((from) => {
+        const video = document.querySelector("video");
+        if (video.error) return { media_error: video.error.message || `Media error ${video.error.code}` };
+        const advanced = video.currentTime - from;
+        if (advanced >= 0.25 && (!video.paused || video.ended)) return { played_after_choice_s: advanced };
+      }, { timeout: 10000 }, held.time);
+      const resumed = await playback.jsonValue();
+      const after = await frameState(page);
+      report.record(name,
+        state.failure.reason === expectReason && held.paused && !!state.panel && !resumed.media_error && after.status === "off" &&
+          (after.originalGain === null || after.originalGain === 1),
+        { reason: state.failure.reason, message: state.panel, paused_while_failed: held.paused, ...resumed });
+    } finally {
+      await page.close();
+    }
   });
 }
 if (h264) await failsClosed("plain MP4 file: fails closed until the user chooses", "", "progressive", "source");
@@ -761,23 +793,25 @@ await step("two tabs share one model", async () => {
   source = audioFile(BASE);
   const first = await open(BASE);
   await play(first);
-  await timeUntilOn(first, "first tab");
+  await settled(first, "first tab with the next chunk ready");
+  const memoryOneTab = memoryOfBrowser(browser);
   const second = await open(BASE);
   await seek(second, 60);
+  const start = performance.now();
   await play(second);
-  const { ms, state } = await timeUntilOn(second, "second tab");
-  // A video still buffering after the seek is not held yet, and shows "on" before its audio.
-  await settled(second, "second tab with the next chunk ready");
+  // The button can show "on" before the seek has data or the model has reported.
+  const state = await settled(second, "second tab with the next chunk ready");
+  const bufferedMs = Math.round(performance.now() - start);
   await sleep(8000);
   const memory = memoryOfBrowser(browser);
+  // Check both tabs together, before the blocking audio analysis.
+  const [model1, model2] = await Promise.all([modelOf(first), modelOf(second)]);
   const a1 = analyze(await dump(first, 7), "tab-1", { source });
   const a2 = analyze(await dump(second, 7), "tab-2", { source });
-  // One shared worker holds the model for both tabs.
-  const [model1, model2] = [await modelOf(first), await modelOf(second)];
   const shared = !!model1 && model1.id === model2?.id && model1.clients >= 2;
-  report.record("two tabs share one model", shared && state.model && good(a1) && good(a2) &&
-    (!memoryOneTab || memory.extension_mb - memoryOneTab.extension_mb < 250), {
-    model_shared: shared, model_clients: model1?.clients ?? null, second_tab_audio_ms: ms, memory_one_tab: memoryOneTab, memory_two_tabs: memory,
+  report.record("two tabs share one model", shared && isOn(state) && state.model && good(a1) && good(a2) &&
+    memory.extension_mb - memoryOneTab.extension_mb < 250, {
+    model_shared: shared, model_clients: model1?.clients ?? null, second_tab_buffered_ms: bufferedMs, memory_one_tab: memoryOneTab, memory_two_tabs: memory,
     tab1_media_env_corr: a1.media_env_corr, tab2_media_env_corr: a2.media_env_corr,
   });
   await first.close();

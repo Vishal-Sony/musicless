@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { configKey, createDemuxer } from "../../extension/demux.js";
 import * as grid from "../../extension/grid.js";
-import { flush, load } from "./sandbox.mjs";
+import { flush, load, plain } from "./sandbox.mjs";
 
 const WEBM = 'audio/webm; codecs="opus"';
 const opus = new Uint8Array(readFileSync(new URL("./fixtures/opus.webm", import.meta.url)));
@@ -24,7 +24,7 @@ class Port {
   postMessage(message) { this.sent.push(message); }
 }
 
-function workerSandbox({ supported = true, configure = null } = {}) {
+function workerSandbox({ supported = true, configure = null, safari = false } = {}) {
   let now = 0;
   const timers = new Set();
   const decoders = [];
@@ -72,15 +72,18 @@ function workerSandbox({ supported = true, configure = null } = {}) {
     synthesize: () => ({ left: new Float32Array(grid.WINDOW_SAMPLES), right: new Float32Array(grid.WINDOW_SAMPLES) }),
     AudioDecoder,
     EncodedAudioChunk: class { constructor(init) { Object.assign(this, init); } },
+    AbortController,
     performance: { now: () => now },
     setTimeout: (fn, ms = 0) => { const timer = { fn, at: now + ms }; timers.add(timer); return timer; },
     clearTimeout: (timer) => timers.delete(timer),
     setInterval: (fn, ms) => { const timer = { fn, at: now + ms, every: ms }; timers.add(timer); return timer; },
     clearInterval: (timer) => timers.delete(timer),
+    URL,
     self: {},
   };
   Object.assign(env, load("model-client.js", env));
-  load("tab-worker.js", env);
+  const workerUrl = `${safari ? "safari-web-extension" : "chrome-extension"}://id/tab-worker.js`;
+  load("tab-worker.js", env, { rewrite: (source) => source.replaceAll("import.meta.url", JSON.stringify(workerUrl)) });
   const content = new Port();
   const modelPort = new Port();
   const w = {
@@ -114,8 +117,8 @@ function workerSandbox({ supported = true, configure = null } = {}) {
       }
       for (const entry of entries) w.send({ type: "entries", streamId: id, entries: [entry] });
     },
-    want(id, chunks, { playing = true, position = 0, duration = 600, forget = [] } = {}) {
-      w.send({ type: "want", streamId: id, chunks, forget, duration, playing, position });
+    want(id, chunks, { playing = true, position = 0, duration = 600, forget = [], short = false } = {}) {
+      w.send({ type: "want", streamId: id, chunks, forget, duration, playing, short, position });
     },
     runs() { return modelPort.sent.filter((message) => message.type === "run"); },
     // Answers the shared model's oldest unanswered run.
@@ -280,6 +283,167 @@ test("the chunk a playing video waits for goes before another video's look-ahead
   assert.equal(w.runs()[1].priority, 1, "then the look-ahead");
 });
 
+test("after a seek, the job being made gives way to the chunk now needed", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 60);
+  w.want(1, [{ k: 2, from: grid.chunkStart(2) }], { position: 5 });
+  await w.advance();
+  assert.equal(w.runs().length, 1, "the look-ahead went to the shared model");
+  w.want(1, [{ k: 4, from: grid.chunkStart(4) + 1 }], { position: grid.chunkStart(4) + 1 }); // a seek
+  await w.advance();
+  assert.deepEqual(w.modelPort.sent.filter((message) => message.type === "cancel").map((message) => message.id), [w.runs()[0].id],
+    "the model is told to drop it");
+  assert.equal(w.runs().length, 2, "the needed chunk goes to the model at once");
+  assert.equal(w.runs()[1].priority, 0);
+  w.fromModel({ type: "result", id: w.runs()[0].id, mask: new Float32Array(8), ms: 1 }); // it had started: its result comes anyway
+  w.answer();
+  await w.advance();
+  assert.deepEqual(w.chunks(1).map((message) => message.k), [4], "only the needed chunk is sent");
+  assert.equal(w.errors().length, 0, "a job given up is no failure");
+  w.want(1, [{ k: 2, from: grid.chunkStart(2) }], { position: 5 }); // and back
+  await w.advance();
+  assert.equal(w.runs().length, 3, "a chunk given up is made when it is wanted again");
+});
+
+test("a job still wanted keeps its place unless a more urgent chunk is ready", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 60);
+  w.want(1, [{ k: 1, from: grid.chunkStart(1) }, { k: 2, from: grid.chunkStart(2) }], { position: 5 });
+  await w.advance();
+  w.want(1, [{ k: 1, from: grid.chunkStart(1) }, { k: 2, from: grid.chunkStart(2) }], { position: 6 }); // the same, a little later
+  await w.advance();
+  assert.equal(w.modelPort.sent.filter((message) => message.type === "cancel").length, 0);
+  w.want(1, [{ k: 0, from: 0 }, { k: 1, from: grid.chunkStart(1) }], { position: 0 }); // a seek back: chunk 0 first
+  await w.advance();
+  assert.equal(w.modelPort.sent.filter((message) => message.type === "cancel").length, 1);
+  w.answer(1);
+  await w.advance();
+  w.answer(1);
+  await w.advance();
+  assert.deepEqual(w.chunks(1).map((message) => message.k), [0, 1], "chunk 0, then chunk 1 again");
+});
+
+test("after a seek, the look-ahead waits until the chunk at the playhead has its audio", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 15, { from: grid.chunkStart(2) - 1 }); // audio still kept from before, ahead of the new position
+  const at = grid.chunkStart(1) + 3;
+  w.want(1, [{ k: 1, from: at - 0.25 }, { k: 2, from: grid.chunkStart(2) }], { position: at });
+  await w.advance();
+  assert.equal(w.runs().length, 0, "chunk 2 does not go first");
+  w.feed(1, 12, { from: at - 1, header: false }); // the player's audio for the new position
+  await w.advance();
+  assert.equal(w.runs().length, 1);
+  w.answer();
+  await w.advance();
+  assert.deepEqual(w.chunks(1).map((message) => message.k), [1]);
+});
+
+test("audio arriving for the chunk at a playhead takes the model from a less urgent job", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(2); // a paused video's chunk
+  w.feed(2, 15);
+  w.want(2, [{ k: 0, from: 0 }], { playing: false });
+  w.stream(1); // a playing video seeked: its audio has not come yet
+  w.want(1, [{ k: 0, from: 0 }], { position: 0 });
+  await w.advance();
+  assert.deepEqual(w.runs().map((message) => message.priority), [10]);
+  w.feed(1, 15);
+  await w.advance();
+  assert.deepEqual(w.modelPort.sent.filter((message) => message.type === "cancel").map((message) => message.id), [w.runs()[0].id]);
+  assert.deepEqual(w.runs().map((message) => message.priority), [10, 0], "the needed chunk goes at once");
+});
+
+test("seeking onto the chunk being made moves it up in the shared model's queue", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 60);
+  const ahead = [{ k: 2, from: grid.chunkStart(2) }, { k: 3, from: grid.chunkStart(3) }];
+  w.want(1, ahead, { position: 5 });
+  await w.advance();
+  assert.equal(w.runs()[0].priority, 2);
+  w.want(1, ahead, { position: grid.chunkStart(2) + 1 }); // a seek into it
+  await w.advance();
+  assert.deepEqual(plain(w.modelPort.sent.filter((message) => message.type === "priority")), [{ type: "priority", id: w.runs()[0].id, priority: 0 }]);
+  assert.equal(w.modelPort.sent.filter((message) => message.type === "cancel").length, 0, "kept, not made again");
+  assert.equal(w.runs().length, 1);
+});
+
+test("quick seeks while the model is busy keep at most two inputs posted to it", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 60);
+  for (let i = 0; i < 12; i++) {
+    const k = i % 2 ? 2 : 4;
+    w.want(1, [{ k, from: grid.chunkStart(k) + 1 }], { position: grid.chunkStart(k) + 1 });
+    await w.advance();
+  }
+  assert.equal(w.runs().length, 2, "one running, one queued; the rest wait in the tab");
+  const [first, second] = w.runs();
+  w.fromModel({ type: "result", id: first.id, mask: new Float32Array(8), ms: 1 }); // it had started
+  await w.advance();
+  assert.equal(w.runs().length, 3, "the chunk now needed goes in its place");
+  w.fromModel({ type: "error", id: second.id, message: "cancelled" });
+  w.answer();
+  await w.advance();
+  assert.deepEqual(w.chunks(1).map((message) => message.k), [2], "only the last seek's chunk");
+  assert.equal(w.errors().length, 0);
+});
+
+test("two given-up runs the shared model never answers do not hold the tab while it answers pings", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 90); // through chunk 6, so its run is ready and waits in the tab
+  for (const k of [2, 4, 6]) {
+    w.want(1, [{ k, from: grid.chunkStart(k) + 1 }], { position: grid.chunkStart(k) + 1 });
+    await w.advance();
+  }
+  assert.equal(w.runs().length, 2, "both slots hold given-up runs; chunk 6's run waits in the tab");
+  let pongs = 0;
+  for (let i = 0; i < 9; i++) {
+    const before = w.modelPort.sent.length;
+    await w.advance(5000);
+    // Alive: every ping is answered, but the two given-up runs never come back.
+    for (const message of w.modelPort.sent.slice(before)) if (message.type === "ping") { w.fromModel({ type: "pong" }); pongs++; }
+  }
+  assert.ok(pongs > 0, "the model kept answering pings");
+  assert.equal(w.runs().length, 2, "and chunk 6's run was never posted");
+  const fatal = w.errors().find((message) => message.fatal);
+  assert.ok(fatal, "within the silence deadline the connection is given up, so the tab starts a new worker");
+  assert.match(fatal.message, /stopped/);
+});
+
+test("a real error in a job being given up still fails its video", async () => {
+  let broken = true;
+  const w = workerSandbox({ configure: () => { if (broken) { broken = false; throw new Error("decoder broke"); } } });
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 60);
+  w.want(1, [{ k: 2, from: grid.chunkStart(2) }], { position: 5 });
+  await w.advance(1); // checking the decoder config
+  w.want(1, [{ k: 4, from: grid.chunkStart(4) + 1 }], { position: grid.chunkStart(4) + 1 }); // a seek: the job gives way
+  await w.advance();
+  assert.deepEqual(w.errors().map((message) => message.message), ["Separation failed: decoder broke"]);
+  assert.equal(w.runs().length, 0, "the failed video stops");
+});
+
 test("ahead of the playhead a late start counts as part of the window; at the playhead it is kept", async () => {
   const w = workerSandbox();
   w.start();
@@ -415,6 +579,108 @@ test("chunks kept from an earlier worker are made again if their audio changed o
   gone.send({ type: "replayed", streamId: 1 });
   await gone.advance();
   assert.deepEqual(gone.changed(), [[0]]);
+});
+
+// Safari's players may not load the rest of a window until the video plays on.
+test("the first chunk a page waits for is made from the part that is there if the page takes it, then in full", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  const second = grid.chunkStart(1);
+  const wanted = [1, 2].map((k) => ({ k, from: grid.chunkStart(k) }));
+  const position = second - 3;
+  const step = async () => {
+    await w.advance();
+    if (w.runs().some((run) => !run.answered)) w.answer();
+    await w.advance();
+    return w.chunks(1).map(({ k, cut, short }) => ({ k, cut, short }));
+  };
+  w.feed(1, 14); // about 3 s into chunk 1
+  w.want(1, wanted, { position, short: true });
+  assert.deepEqual(await step(), [], "too little to be worth it");
+  w.feed(1, 6, { from: PASS_SECONDS * Math.ceil(14 / PASS_SECONDS), header: false });
+  w.want(1, wanted, { position });
+  assert.deepEqual(await step(), [], "not unless the page takes it");
+  w.want(1, wanted, { position, short: true });
+  const [part, ...others] = await step();
+  assert.equal(others.length, 0);
+  assert.equal(part.k, 1);
+  assert.equal(part.short, true);
+  const held = w.held(1).last;
+  assert.ok(Math.abs(part.cut - held) < 0.02, `cut where the audio ends, ${part.cut} of ${held}`);
+  assert.equal((await step()).length, 1, "and not made again from the same audio");
+  w.feed(1, 9, { from: PASS_SECONDS * Math.round(held / PASS_SECONDS), header: false });
+  const all = await step();
+  assert.equal(all.length, 2);
+  assert.deepEqual({ k: all[1].k, short: all[1].short }, { k: 1, short: false }, "the whole one follows");
+  assert.deepEqual(w.changed(), [], "and the page keeps playing the part until it has it");
+});
+
+test("other audio over a short chunk drops it at once", async () => {
+  const w = workerSandbox();
+  w.start();
+  w.ready();
+  w.stream(1);
+  w.feed(1, 8);
+  w.want(1, [{ k: 0, from: 0 }], { short: true });
+  await w.advance();
+  w.answer();
+  await w.advance();
+  assert.equal(w.chunks(1)[0].short, true);
+  w.feed(1, 3, { other: true });
+  await w.advance();
+  assert.deepEqual(w.changed(), [[0]]);
+});
+
+test("a whole chunk given up leaves the short one the page has, unless the page dropped it", async () => {
+  for (const dropped of [false, true]) {
+    const w = workerSandbox();
+    w.start();
+    w.ready();
+    w.stream(1);
+    w.feed(1, 8);
+    w.want(1, [{ k: 0, from: 0 }], { short: true });
+    await w.advance();
+    w.answer();
+    await w.advance();
+    assert.equal(w.chunks(1)[0].short, true);
+    const end = w.held(1).last;
+    w.feed(1, 9, { from: PASS_SECONDS * Math.round(end / PASS_SECONDS), header: false });
+    await w.advance();
+    assert.equal(w.runs().length, 2, "the whole one is being made");
+    w.want(1, [{ k: 4, from: grid.chunkStart(4) }], { position: grid.chunkStart(4), forget: dropped ? [0] : [] }); // a seek
+    await w.advance();
+    if (dropped) {
+      w.fromModel({ type: "error", id: w.runs()[1].id, message: "cancelled" });
+      w.entry(1, { kind: "remove", bufferId: 2, start: end, end: Infinity });
+      w.want(1, [{ k: 0, from: 0 }], { short: true }); // and back, with no more audio than before
+      await w.advance();
+      assert.equal(w.runs().length, 3, "the short one is made again");
+    } else {
+      w.feed(1, 3, { header: false, other: true });
+      await w.advance();
+      assert.deepEqual(w.changed(), [[0]], "other audio still drops the short one");
+    }
+  }
+});
+
+test("other audio where a short chunk's audio was removed drops it too; the same audio does not", async () => {
+  for (const other of [false, true]) {
+    const w = workerSandbox();
+    w.start();
+    w.ready();
+    w.stream(1);
+    w.feed(1, 8);
+    w.want(1, [{ k: 0, from: 0 }], { short: true });
+    await w.advance();
+    w.answer();
+    await w.advance();
+    w.entry(1, { kind: "remove", bufferId: 2, start: 0, end: Infinity });
+    w.feed(1, 3, { header: false, other });
+    await w.advance();
+    assert.deepEqual(w.changed(), other ? [[0]] : []);
+  }
 });
 
 test("a chunk an earlier worker cut short at the stream's end is made again when the stream goes on", async () => {
@@ -653,4 +919,22 @@ test("a failed model connection rejects subsequent work and reports failure once
   assert.equal(w.runs().length, 0);
   assert.equal(w.errors().filter(message => message.fatal).length, 1);
   assert.equal(w.content.sent.filter(message => message.type === "model").length, 0);
+});
+
+test("in Safari, seeking back more than 3 minutes into still-buffered audio keeps separating while bytes stay capped at 16 MiB", async () => {
+  const w = workerSandbox({ safari: true });
+  w.start(); w.ready();
+  w.stream(1);
+  w.feed(1, 250);
+  w.want(1, [{ k: 19, from: 225 }], { position: 230 });
+  await w.advance();
+  w.answer();
+  await w.advance();
+  w.want(1, [{ k: 2, from: 24 }], { position: 30 });
+  await w.advance();
+  assert.equal(w.runs().length, 2, "backward seek to 30 s still separates without re-append");
+  const frames = (from, count, size) => Array.from({ length: count }, (_, i) => ({ time: from + i * 0.02, duration: 0.02, data: new Uint8Array(size) }));
+  w.addRaw(1, frames(300, 24, 2 ** 20)); // 24 MiB of frames ahead of playhead
+  await w.advance();
+  assert.ok(w.held(1).bytes <= 16 * 2 ** 20, `${w.held(1).bytes / 2 ** 20} MiB`);
 });

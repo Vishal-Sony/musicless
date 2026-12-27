@@ -13,6 +13,20 @@ ort.env.logLevel = "error";
 const MODEL_URL = new URL("./model/spleeter-2stems.onnx", import.meta.url).href;
 export const INPUT_SHAPE = [2, 1, FRAMES, BINS];
 
+// Yield one macrotask so higher-priority jobs posted during a run can enter
+// the queue before the next pick, without setTimeout clamping in hidden frames.
+function yieldTurn() {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 // Lower priority values run first; equal priorities run in arrival order.
 export function createModel() {
   let session = null;
@@ -48,13 +62,14 @@ export function createModel() {
       while (queue.length) {
         // A run holds this thread until it ends, so jobs posted meanwhile (from
         // any tab) are still waiting as messages: let them in, then pick.
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await yieldTurn();
         try {
           await load();
         } catch (error) {
           for (const job of queue.splice(0)) job.reject(error);
           return;
         }
+        if (!queue.length) break; // withdrawn meanwhile
         let best = 0;
         for (let i = 1; i < queue.length; i++) if (queue[i].priority < queue[best].priority) best = i;
         const [job] = queue.splice(best, 1);
@@ -78,11 +93,24 @@ export function createModel() {
       return seconds;
     },
     // magnitude: Float32Array shaped INPUT_SHAPE. Resolves to { mask, ms }.
-    run(magnitude, priority) {
+    // Aborting `signal` withdraws a job that is still waiting; a running one finishes.
+    run(magnitude, priority, signal) {
       return new Promise((resolve, reject) => {
-        queue.push({ magnitude, priority, resolve, reject });
+        const job = { magnitude, priority, signal, resolve, reject };
+        queue.push(job);
+        signal?.addEventListener("abort", () => {
+          const at = queue.indexOf(job);
+          if (at < 0) return;
+          queue.splice(at, 1);
+          reject(new Error("cancelled"));
+        }, { once: true });
         pump();
       });
+    },
+    // A waiting job changes places: its video seeked onto it, or paused.
+    prioritize(signal, priority) {
+      const job = queue.find((job) => job.signal === signal);
+      if (job) job.priority = priority;
     },
   };
 }

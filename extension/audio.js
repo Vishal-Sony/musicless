@@ -3,9 +3,10 @@
 // allowance); it is resumed on the next gesture or playback.
 
 let context = null;
-const graphs = new WeakMap(); // media element -> its routing, which cannot be undone
+const graphs = new WeakMap(); // media element -> its routing
 
 export const IN_FIREFOX = chrome.runtime.getURL("").startsWith("moz-extension:");
+export const IN_SAFARI = chrome.runtime.getURL("").startsWith("safari-web-extension:");
 
 // Firefox stops a copy of Musicless that is removed or updated without a word
 // to it, while what it set up in the page plays on (docs/how-it-works.md,
@@ -18,8 +19,67 @@ const LEASH_SECONDS = 3;
 const FADE_SECONDS = 0.05;
 const LEASH_KEY = "musiclessLeash"; // capture.js reads it too
 
+// On iOS Safari, "playback" keeps Web Audio playing even when the hardware
+// silent switch is on or the video element is momentarily held.
+function setAudioSession(type) {
+  if (!IN_SAFARI || !("audioSession" in navigator) || navigator.audioSession.type === type) return;
+  try {
+    navigator.audioSession.type = type;
+  } catch {
+    // Ignore if the browser disallows changing the audio session type.
+  }
+}
+
+// While the session type is "playback", WebKit neither interrupts Web Audio nor
+// gives up the audio session when iOS suspends the page. iOS takes the session
+// anyway, and a page that comes back believing it still has it never asks for
+// it again: every AudioContext then says "running" while its clock stands
+// still, or moves without a sound. So what is paused in the background, or
+// plays its original sound there, lets go of both first, and resumeAudio()
+// takes them back.
+let released = false;
+export function releaseSafariAudio(asleep) {
+  if (!IN_SAFARI || !context || context.state !== "running") return;
+  for (const video of document.querySelectorAll("video")) {
+    // Another video still plays through it, or waits to (playback-intent.js).
+    if (graphs.get(video)?.silenced && (!video.paused || (video !== asleep && video.dataset.musiclessPlaybackHeld === "1"))) return;
+  }
+  letGo(context);
+}
+
+function letGo(ctx) {
+  released = true;
+  setAudioSession("auto");
+  return ctx.suspend().catch(() => {});
+}
+
+// The same for a context found frozen, with the videos it plays paused: WebKit
+// gives up the audio session only once nothing plays. The context is kept the
+// first time, as a new one may need a click to start.
+const ANSWER_MS = 500; // a broken audio device may never answer
+const answered = (promise) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ANSWER_MS))]);
+export async function restartSafariAudio({ fresh = false } = {}) {
+  if (!IN_SAFARI || !context) return;
+  const ctx = context;
+  await answered(letGo(ctx));
+  if (ctx !== context) return;
+  if (fresh) refreshSafariAudio();
+  await answered(resumeAudio());
+}
+
+function bindSafariOutput(graph, ctx) {
+  const level = graph.output ? graph.output.gain.value : 1;
+  graph.output?.disconnect();
+  const output = ctx.createGain();
+  output.gain.value = level;
+  output.connect(ctx.destination);
+  graph.ctx = ctx;
+  graph.output = output;
+}
+
 export function audioContext() {
   if (!context) {
+    setAudioSession("playback");
     context = new AudioContext({ latencyHint: "playback" });
     for (const type of ["pointerdown", "keydown", "touchend"]) {
       window.addEventListener(type, resumeAudio, { capture: true, passive: true });
@@ -28,38 +88,137 @@ export function audioContext() {
   return context;
 }
 
+// On iOS Safari, switching away to another tab that plays audio can leave this
+// tab's AudioContext interrupted or silently detached from CoreAudio even after
+// resume(). Because Safari skips createMediaElementSource(), we can close the
+// stale AudioContext and rebind every routed video's output gain to a fresh one.
+export function refreshSafariAudio() {
+  if (!IN_SAFARI || !context) return context;
+  released = false;
+  setAudioSession("playback");
+  let next;
+  try {
+    next = new AudioContext({ latencyHint: "playback" });
+  } catch {
+    return context;
+  }
+  const previous = context;
+  context = next;
+  for (const video of document.querySelectorAll("video")) {
+    const graph = graphs.get(video);
+    if (graph) bindSafariOutput(graph, next);
+  }
+  previous.close().catch(() => {});
+  next.resume().catch(() => {});
+  return next;
+}
+
+// Logical user mute state: in Safari, native video.muted stays true while
+// Musicless silences original audio, so safari-silence.js mirrors the user's
+// mute state to dataset.musiclessUserMuted.
+export function isMuted(video) {
+  if (IN_SAFARI && video.dataset.musiclessUserMuted !== undefined) {
+    return video.dataset.musiclessUserMuted === "1";
+  }
+  return video.muted;
+}
+
+export function setOriginalAudible(graph, audible) {
+  if (!graph) return;
+  if (graph.original) {
+    graph.original.gain.value = audible ? 1 : 0;
+    return;
+  }
+  // Safari native silence: the content script runs in the isolated world, so
+  // setting video.muted drives the real native mute state directly (even on a
+  // detached element) while safari-silence.js shadows video.muted for the page.
+  const { video } = graph;
+  if (!audible) {
+    if (!graph.silenced) {
+      video.dataset.musiclessUserMuted ??= video.muted ? "1" : "0";
+      graph.silenced = true;
+    }
+    video.dataset.musiclessNativeSilence = "1";
+    if (!video.muted) video.muted = true;
+  } else if (graph.silenced) {
+    const userMuted = video.dataset.musiclessUserMuted === "1";
+    delete video.dataset.musiclessNativeSilence;
+    delete video.dataset.musiclessUserMuted;
+    video.muted = userMuted;
+    graph.silenced = false;
+  }
+}
+
+export function originalGain(graph) {
+  if (!graph) return null;
+  return graph.original ? graph.original.gain.value : (graph.silenced ? 0 : 1);
+}
+
+// Safari routing has no createMediaElementSource(), so a disposed video's
+// route can be cleanly undone and released from the cache.
+export function releaseRoute(video) {
+  const graph = graphs.get(video);
+  if (!graph) return;
+  setOriginalAudible(graph, true);
+  if (!IN_SAFARI) return;
+  graph.output.disconnect();
+  graphs.delete(video);
+}
+
 // Suspended (no gesture yet) or interrupted (another app took the audio device).
+// Returns a promise for the context to run again, if it did not.
 export function resumeAudio() {
-  if (context?.state === "suspended" || context?.state === "interrupted") context.resume().catch(() => {});
+  if (!context) return;
+  if (IN_SAFARI && context.state === "interrupted") {
+    const previous = context;
+    if (refreshSafariAudio() !== previous) return;
+  }
+  if (released || context.state === "suspended" || context.state === "interrupted") {
+    released = false; // also while it is still being suspended: WebKit does one after the other
+    setAudioSession("playback");
+    return context.resume().catch(() => {});
+  }
 }
 
 // Route a media element through Web Audio: its own track goes through
 // `original` (muted to silence it) and separated audio plays through `output`.
 // The page's volume and mute still apply to the element; `output` follows them.
+//
+// In Safari, WebKit's MediaSource / ManagedMediaSource pipeline ignores
+// createMediaElementSource(), so we skip it and silence the element natively
+// while safari-silence.js shadows `muted` in the page world.
 export function routeElement(video) {
   let graph = graphs.get(video);
-  if (!graph) {
-    const ctx = audioContext();
-    const element = ctx.createMediaElementSource(video);
-    const original = ctx.createGain();
-    const output = ctx.createGain();
-    const leash = IN_FIREFOX ? ctx.createGain() : null;
-    leash?.connect(ctx.destination);
-    const out = leash ?? ctx.destination;
-    element.connect(original).connect(out);
-    output.connect(out);
-    graph = { ctx, element, original, output, leash };
+  if (graph) {
+    if (IN_SAFARI && graph.ctx !== context) bindSafariOutput(graph, audioContext());
+    return graph;
+  }
+  const ctx = audioContext();
+  if (IN_SAFARI) {
+    graph = { ctx, video, element: null, original: null, output: null, leash: null, silenced: false };
+    bindSafariOutput(graph, ctx);
     graphs.set(video, graph);
-    if (IN_FIREFOX) {
-      renewLeash(graph);
-      leaveLeash(video, leash);
-      // Timers run seldom in a background tab: playing must not wait for one.
-      video.addEventListener("play", () => renewLeash(graph));
-      // Once a playing video is routed, Firefox plays its own sound about
-      // 130 ms ahead of its picture until the next seek, as heard after Restore
-      // original sound. A seek to where it already is keeps the two together.
-      if (!video.paused && !video.seeking && video.currentTime > 0) video.currentTime = video.currentTime;
-    }
+    return graph;
+  }
+  const element = ctx.createMediaElementSource(video);
+  const original = ctx.createGain();
+  const output = ctx.createGain();
+  const leash = IN_FIREFOX ? ctx.createGain() : null;
+  leash?.connect(ctx.destination);
+  const out = leash ?? ctx.destination;
+  element.connect(original).connect(out);
+  output.connect(out);
+  graph = { ctx, element, original, output, leash };
+  graphs.set(video, graph);
+  if (IN_FIREFOX) {
+    renewLeash(graph);
+    leaveLeash(video, leash);
+    // Timers run seldom in a background tab: playing must not wait for one.
+    video.addEventListener("play", () => renewLeash(graph));
+    // Once a playing video is routed, Firefox plays its own sound about
+    // 130 ms ahead of its picture until the next seek, as heard after Restore
+    // original sound. A seek to where it already is keeps the two together.
+    if (!video.paused && !video.seeking && video.currentTime > 0) video.currentTime = video.currentTime;
   }
   return graph;
 }

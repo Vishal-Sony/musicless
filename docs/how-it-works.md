@@ -22,20 +22,22 @@ video plays, and plays them in place of the original track.
 | --- | --- |
 | `capture.js` | Page world, before the site's scripts. Wraps `MediaSource`/`SourceBuffer` so it sees the encoded audio the player appends (Opus in WebM, AAC in MP4), and the ranges it removes or replaces (such as another audio track). Every wrapper calls the browser's own method first and records only what the browser accepted, so Musicless can never break the player. Keeps at most 16 MiB of recent audio per stream and 48 MiB per page, trimmed at segment boundaries with the format header kept, and frees a stream when its player detaches it. Until the user has turned Musicless on, it keeps only format headers. Nothing is downloaded. |
 | `intent.js` | Page world. Reports the page's `play()`/`pause()` calls, so a pause the user makes while Musicless holds the video is not undone. |
+| `safari-silence.js` | Page world, Safari only (`tools/safari-manifest.mjs`). Shadows `HTMLMediaElement.prototype.muted` while `audio.js` silences the element natively, keeping the user's logical mute state and mapping iOS native fullscreen speaker toggles to it. |
+| `script-speed.js` | Safari only, in effect: times a short loop once per page to tell Enhanced Security mode (scripts without a JIT) from an ordinary page (Browser quirks). |
 | `content.js`, `main.js` | Built into the classic content script `content.bundle.js` by pinned, build-only esbuild. Chrome loads it directly, avoiding cross-origin module requests that can log origin errors on YouTube after an extension reload. Give every `<video>` a `Session` as soon as it appears (before it can play) and a `Button` once it has a visible player. `capture-bus.js` checks every message from the page world before anything acts on it. |
 | `session.js` | One video's music removal: follows its source, routes its audio through Web Audio (original silenced, separated voices at the page's volume), asks the engine for chunks around the playhead, schedules them on the video's clock, holds the video when a chunk is missing, fails closed. |
 | `audio.js`, `playback-intent.js` | The page's one AudioContext and each video's routing; in Firefox, the leash and taking a video over from an earlier copy (Browser quirks). The user's play or pause, kept apart from Musicless's holds. |
-| `button.js`, `content.css`, `i18n.js` | What Musicless shows on a video, in English or Arabic (`_locales/`): a button in YouTube's own control bar (or the embedded player's top row, or a Short's own row of buttons; a small corner button where a player has none), a spinner in the middle of the video while the first audio is prepared, a play button when the browser waits for a click, and the recovery dialog. It shows and hides with YouTube's controls, and ignores clicks a page script fakes. Alt+Shift+M (`main.js`) does what a click on the visible video's button does, except while the user types. |
-| `engine.js` | The page's connection to the hidden frame; routes messages by stream; notices a frame or worker that has gone away and starts a new one; removes the frame 30 s after nothing uses it. |
-| `separator.html/js` | A transparent 1×1 frame that ignores pointer events, in the extension's own origin (WebAssembly allowed, out of the page's reach). It accepts one connection, and only with a random token that page scripts cannot read: the background script (a service worker in Chrome, an event page in Firefox) makes it once, and the content script sends it only to the extension's own origin, fixed when the frame is created. Then it starts the tab worker and connects it to the shared model. |
-| `tab-worker.js` | Per tab: demuxes (`demux.js`), decodes with WebCodecs (or Web Audio in the extension frame when the worker lacks `AudioDecoder`), resamples to 44.1 kHz, computes the STFT (`dsp.js`), sends it to the model, synthesizes the voices and crossfades the window edges. Keeps at most 64 MiB of audio per video and nothing more than 15 minutes behind the playhead, and separates again whatever the player replaced. |
-| `model-client.js` | Per-tab connection to the shared model: readiness, request IDs, deadlines and heartbeat. Reports failures back to the tab worker without depending on its stream or scheduling state. |
-| `model-worker.js`, `model.js` | One copy of the model for every tab (a shared worker; WebCodecs is not available there, which is why decoding stays per tab). A priority queue puts the chunk a playing video needs first. |
+| `button.js`, `content.css`, `i18n.js` | What Musicless shows on a video, in English or Arabic (`_locales/`): a button in YouTube's own control bar (or the embedded player's top row, or a Short's own row of buttons; a small corner button where a player has none), a spinner in the middle of the video while the first audio is prepared, a play button when the browser waits for a click, and the recovery dialog. It shows and hides with YouTube's controls, and ignores clicks a page script fakes. Alt+Shift+M (`main.js`) does what a click on the visible video’s button does, except while the user types. |
+| `engine.js` | The page's connection to the hidden frame; routes messages by stream; notices a frame or worker that has gone away and starts a new one; removes the frame 30 s (10 s in Safari) after nothing uses it. |
+| `separator.html/js` | A transparent 1×1 frame that ignores pointer events, in the extension's own origin (WebAssembly allowed, out of the page's reach). It accepts one connection, and only with a random token that page scripts cannot read: the background script (a service worker in Chrome, an event page in Firefox and Safari) makes it once (and seeds it on install), and the content script sends it only to the extension's own origin, fixed when the frame is created. Then it starts the tab worker and connects it to the model worker (shared in Chrome/Firefox, dedicated per tab in Safari). |
+| `tab-worker.js` | Per tab: demuxes (`demux.js`), decodes with WebCodecs (or Web Audio in the extension frame when the worker lacks `AudioDecoder`), resamples to 44.1 kHz, computes the STFT (`dsp.js`), sends it to the model, synthesizes the voices and crossfades the window edges. Keeps at most 64 MiB of audio per video (16 MiB in Safari) and nothing more than 15 minutes behind the playhead, and separates again whatever the player replaced. |
+| `model-client.js` | Per-tab connection to the model worker: readiness, request IDs, deadlines and heartbeat. Reports failures back to the tab worker without depending on its stream or scheduling state. |
+| `model-worker.js`, `model.js` | Runs the model (one shared worker across tabs in Chrome and Firefox; a dedicated worker per tab in Safari because WebKit's `SharedWorker` cannot load `safari-web-extension://` imports). A priority queue puts the chunk a playing video needs first. |
 | `failures.js`, `navigation.js` | Failure messages and recovery actions in one policy; position-preserving page reloads shared by recovery and Back to the video. |
 | `player-glyph.js` | Geometry shared by the player button and the static glyph generator in `tools/icons.mjs`. |
 | `grid.js` | The model's numbers and the fixed window grid, shared by both sides (`tests/reference.py` mirrors them). |
 | `stretch.js`, `third_party/soundtouch` | Pitch-preserving time-stretch for speeds other than 1x, made a slice at a time from where playback is. |
-| `popup.*`, `welcome.*`, `background.js`, `settings.js` | The toolbar popup, the first-run page, and the stored values: the automatic-removal setting and whether the user chose **Turn on Musicless** (`chrome.storage.sync`), the frame's token (`chrome.storage.local`), and the tab/frame/document identifiers for **Back to the video**, cleared on return or browser-session end (`chrome.storage.session`). |
+| `popup.*`, `welcome.*`, `background.js`, `settings.js`, `site-access.js` | The toolbar popup, the first-run page, and the stored values: the automatic-removal setting and whether the user chose **Turn on Musicless** (`chrome.storage.sync`), the frame's token (`chrome.storage.local`), and the tab/frame/document identifiers for **Back to the video**, cleared on return or browser-session end, and in Safari when setup may next be brought forward and which tabs were just loaded again to leave Enhanced Security mode (`chrome.storage.session`). `site-access.js` asks Safari to allow Musicless on YouTube (Browser quirks). |
 
 ## Where to make a change
 
@@ -50,6 +52,7 @@ video plays, and plays them in place of the original track.
 | Change build inputs | `tools/dependencies.json` holds verified download/model pins; `tools/model-requirements.txt` constrains both the model build and test NumPy. |
 | Add test recording or introspection | `tests/diagnostics/`; the harness instruments a disposable extension copy. Nothing there is packaged. |
 | Carry on when Firefox updates or removes Musicless | `audio.js` (the leash and taking a video over), `main.js` (the earlier copy's leftovers, saying it runs), `playback-intent.js` (the hold mark) and `capture.js` (the reload). See Browser quirks. |
+| Safari Web Extension & container app | `tools/safari-manifest.mjs`, `extension/safari-silence.js`, `scripts/package-safari.sh`, and `safari/` (universal macOS/iOS/iPadOS Xcode project). Setup: `extension/site-access.js`, the nudge in `background.js`, and the companion app's `safari/Shared (App)/`. See Browser quirks. |
 
 Keep page-world capture separate from privileged extension code. The classic
 content bundle and worker modules have different loading and security rules.
@@ -113,8 +116,21 @@ video is also held while the browser keeps Musicless's sound from playing (no
 click on the page yet, or the audio device was taken away), until a click lets
 it play.
 
+Each video asks for the chunk at its playhead and the next four. It also
+keeps the previous four chunks if available, so a jump in either direction
+can reuse audio already separated. The video holds at most ten chunks of
+4 MiB each.
+
 Chunks are separated in order of distance from each video's playhead, so the
-chunk a playing video needs comes before look-ahead work in any tab.
+chunk a playing video needs comes before look-ahead work in any tab. After a
+seek, the chunk being made for the old position gives way at once: it stops
+before the network, or leaves the shared model's queue (a network run already
+going cannot be stopped; its result is ignored), and the video's look-ahead
+waits until the audio at the new position has arrived; when it does, a less
+urgent job gives way then. A seek onto the chunk being made moves it up in the
+shared model's queue. So the chunk now needed is the next to run. Each tab
+keeps at most two runs posted to the model (one running, one queued), so quick
+seeks while the model is busy do not pile up 4 MiB inputs on its port.
 
 ## Before Musicless is turned on
 
@@ -124,10 +140,12 @@ same words and the same button). Until then Musicless reads no audio: capture
 keeps only format headers, no session routes or separates anything, and the
 button on the player ("Turn on Musicless", the note with a small dot) opens the
 first-run page. Opened that way, the page ends with **Back to the video**: the
-background script kept the tab, frame and document that asked. The page focuses
-that tab and reloads where the video is, including when muted, only if the
-original document is still active in that frame. If the tab has navigated
-elsewhere, the new page is left alone.
+background script kept the tab, frame and document that asked. The video reloads
+where it was (on iPhone, YouTube empties the video of a tab that is left, so where
+it was when its button was tapped), including when muted, only if the original
+document is still active in that frame; then the page focuses that tab and
+closes. If the tab has navigated elsewhere, the new page is not reloaded. If the
+tab is gone, the first-run page stays and offers **Open YouTube**.
 Neither focusing the tab nor messaging that document needs an extra permission.
 A video whose audio went by before Musicless was turned on is not
 shown as a failure: its dialog says "Musicless is on" and offers **Reload page**.
@@ -147,8 +165,10 @@ page; see Browser quirks for Firefox), the
 original stays silent, the video pauses, and a dialog in the middle of the
 player offers **Try again** or **Play original sound**. When only a reload can help
 (the extension was updated, the audio went by before it could be captured, the
-engine could not start again, or the sound cannot start), it offers **Reload
-page** instead; on a watch page the reload keeps the position. When nothing can
+engine could not start again, the sound cannot start, or Safari runs the page
+in its Enhanced Security mode and Musicless's own reload did not take it out),
+it offers **Reload page** instead; on a watch page the reload keeps the
+position. When nothing can
 help (copy-protected audio, a format Musicless cannot read, a player whose sound
 it cannot reach), it offers only **Play original sound**, and the dialog itself
 takes focus so that a stray Space does not start the music. Escape or a click
@@ -168,12 +188,16 @@ tests/memory.mjs in Chrome 156 on Linux). The network's share is about
 240 MiB of WebAssembly memory; ONNX Runtime's parallel execution mode, used
 with one thread, plans its buffers in 48 MiB less than the default mode and
 gives identical masks. A WebAssembly instance cannot give memory back: the memory
-is freed by ending the worker. So the model lives in one shared worker for all
-tabs; a paused video lets go of it after two minutes, and the frame (and with
-it the worker) is removed 30 s after no video needs it, which returns the
-memory (tests/memory.mjs checks both). Captured audio is bounded per stream
-(16 MiB) and per page (48 MiB), and the worker keeps at most 64 MiB of encoded
-audio per video.
+is freed by ending the worker. In Chrome and Firefox the model lives in one
+shared worker for all tabs; a paused video lets go of it after two minutes, and
+the frame (and with it the worker) is removed 30 s after no video needs it,
+which returns the memory (tests/memory.mjs checks both). In Safari, each tab
+runs its own dedicated model worker, so paused videos sleep sooner (30 s, or
+5 s when hidden) and idle engines tear down after 10 s. Captured audio is
+bounded per stream (16 MiB, or 6 MiB on iPhone) and per page (48 MiB, or 12 MiB
+on iPhone), the worker keeps at most 64 MiB of encoded audio per video
+(16 MiB in Safari), and the page at most ten separated chunks (40 MiB) per
+video.
 
 ## Browser quirks handled
 
@@ -226,6 +250,79 @@ audio per video.
 - Routing a media element through Web Audio cannot be undone, and a
   cross-origin file routed that way would play silence, so only Media Source
   (blob:) sources are routed; anything else is held instead.
+- Safari (macOS, iOS and iPadOS) has several WebKit-specific adaptations:
+  - iPhone Safari exposes `ManagedMediaSource` and `ManagedSourceBuffer`
+    instead of `MediaSource` and `SourceBuffer`. `capture.js` hooks each method
+    once on the prototype that owns it (avoiding double-wrapping inherited
+    methods) and uses tighter capture limits (6 MiB / 12 MiB) when
+    `MediaSource` is absent; `tab-worker.js` caps encoded audio at 16 MiB on
+    Safari while keeping the full 15-minute seek window.
+  - WebKit ignores `AudioContext.createMediaElementSource()` on
+    `MediaSource`/`ManagedMediaSource` videos (native audio keeps playing
+    alongside Web Audio). On Safari, `audio.js` skips
+    `createMediaElementSource()`, sets `navigator.audioSession.type = "playback"`,
+    and silences the element natively via `video.muted = true` from the isolated
+    world while Safari-only `safari-silence.js` shadows `HTMLMediaElement.prototype.muted`
+    in the page world (preserving logical mute state and mapping iOS native
+    fullscreen speaker toggles to it). WebKit pauses a muted video when its
+    page is hidden and plays it again when the page shows, so `session.js` then
+    puts a video that only Musicless mutes back to what the user wants. With
+    that session type, WebKit neither
+    interrupts Web Audio in a background tab nor gives up the audio session
+    when iOS suspends the page, so back in Safari the context can report
+    `running` while its clock stays frozen, and a new context does not start
+    either; or the clock moves and nothing is heard. So in a hidden tab, a video
+    that is paused long enough, or that Musicless is off for, lets go of
+    both (`releaseSafariAudio()`: session type `auto`, context suspended) and
+    `resumeAudio()` takes them back on Play; a frozen clock found while a video
+    plays makes `session.js` hold it while `restartSafariAudio()` lets go and
+    takes them back (the second time with a new context), before failing
+    closed.
+  - iPhone Safari's `ManagedMediaSource` loads no more once about 30 s are
+    buffered ahead of the playhead, and starts again only below about 10 s, so
+    a video held for its next chunk with less than a whole window (about 12 s)
+    buffered would wait for audio that never comes. In Safari, a video held for
+    2 s, or playing within 4 s of the end of the audio it has, asks for a short
+    chunk: the tab worker makes the first missing chunk from the part of its
+    window that is there (at least 3.5 s more), the video plays it up to its
+    cut, the player loads again, and the whole chunk replaces it.
+  - Safari opens a link from another app (Messages, Mail, the companion app's
+    **Continue in Safari**) in its Enhanced Security mode, where scripts run
+    without a JIT and Musicless cannot remove music in time. If a video's first
+    chunk is still missing after 4 s and a short loop runs at interpreter speed
+    (`script-speed.js`), the page asks the background page to reload its tab
+    (`tabs.reload`), which leaves that mode. Once per tab in 5 min: a page still
+    that slow after its reload (Lockdown Mode slows every page), or whose reload
+    has not come within 5 s, fails closed with **Reload page**. A player embedded
+    in another site goes straight to that button, which reloads the whole tab:
+    the mode covers the page around it too.
+  - WebKit's `SharedWorker` loader omits `safari-web-extension://` scheme
+    handlers (`NSURLError -1002`), so Safari runs `model-worker.js` in a
+    dedicated `Worker` per matching frame with shorter idle/background teardown
+    (`10 s` idle, `30 s` paused / `5 s` hidden paused) to limit memory pressure
+    on iOS. `model.js` yields via `MessageChannel`.
+  - Safari's manifest (`tools/safari-manifest.mjs`) uses a classic
+    non-persistent event page (`scripts` + `persistent: false`) rather than a
+    module service worker and injects `safari-silence.js`. `background.js`
+    seeds `engineToken` on install,
+    `engine.js` reads `engineToken` from `chrome.storage.local` first to avoid
+    waking an idle background script, and `welcome.js` scopes
+    `tabs.sendMessage` by `documentId` alone (Safari rejects passing both
+    `frameId` and `documentId`).
+  - Safari asks before an extension runs on a website, even one its manifest
+    names. The click on **Turn on Musicless** (first-run page or popup) also
+    asks for every YouTube site in one Safari prompt (`site-access.js`), and
+    Musicless is set up only once both are done. Until then, `background.js`
+    brings the first-run page forward when the user opens a tab (the companion
+    app's **Continue in Safari** opens YouTube in one) or Safari starts the
+    event page. After a tab brought it forward, it waits a minute before the next
+    one does, then two, four and so on, up to an hour, until Safari quits
+    (`nudgeAfter`, `nudgeWait`). The companion app only guides turning the
+    extension on in Safari's settings, which Safari reports to it, then sends the
+    user on to Safari.
+  - Safari paints a grayscale toolbar icon in the system accent colour wherever
+    the extension is active, so the toolbar icons draw the note in a slightly
+    warmer paper (`#f4ebdb`, `tools/icons.mjs`) that Safari shows as it is.
 
 ## Messages
 
@@ -234,13 +331,14 @@ audio per video.
 | Content script → `capture.js` | `window.postMessage`, `musicless: "control"` | `hello` (announce your streams), `consent` (whether audio may be kept), `subscribe` (replay a stream's audio, then send its appends as they come), and in Firefox `alive` (this copy runs) | `capture.js` reads only these four; a page can post them too |
 | `capture.js` → content script | `window.postMessage`, `musicless: "capture"` | `stream` (an id and its `blob:` URL), `closed`, `replay` (the audio kept so far, and whether some went by unkept), `event` (one new entry) | `capture-bus.js`: shapes, types, finite numbers, sizes |
 | `intent.js` → content script | a `musicless:playback-intent` event on the `<video>` | the page's own `play()` or `pause()` | `playback-intent.js`: a boolean, nothing else |
-| Content script → service worker | `chrome.runtime.sendMessage` | `engine-token`, `open-welcome` | Only the extension's own scripts can send these |
+| Content script ⇄ `safari-silence.js` (Safari) | `video.dataset` (`musiclessNativeSilence`, `musiclessUserMuted`) | native silence active flag and logical user mute state | `session.js` re-asserts native silence and `video.muted = true` from the isolated world |
+| Content script → service worker | `chrome.runtime.sendMessage` | `engine-token`, `open-welcome`, `leave-enhanced-security` (reload this tab; Safari) | Only the extension's own scripts can send these |
 | First-run page → originating document | `chrome.tabs.sendMessage`, scoped by frame and document IDs | `reload` | The content script queues a position-preserving reload for its visible video and acknowledges whether it was scheduled; a missing receiver never triggers a tab-wide reload |
 | Content script → hidden frame | `postMessage` to the extension's origin, with a port | `musicless-port` (the token) | `separator.js`: the token, one connection |
 | Hidden frame → tab worker | `Worker.postMessage` | `port` (the content script's port and one to the model), `shared-model-failed` | — |
 | Tab worker → extension frame | Worker message with a reply port | `decode-audio` (a complete in-memory audio file) when WebCodecs is unavailable in the worker | Only the frame’s own worker supplies the request and receives the decoded PCM |
 | Content script ⇄ tab worker | the handed-over port | to the worker: `stream`, `drop`, `entries`, `replayed`, `want`, `stats`, `ping`; from it: `connected`, `model`, `chunk`, `checked`, `changed`, `unsupported`, `error`, `stats`, `pong` | Nothing more: only the content script holds this port |
-| Tab worker ⇄ model worker | a port the frame hands over (`client`) | to the model: `load`, `run`, `ping`; from it: `ready`, `failed`, `result`, `error`, `pong` | Nothing more: both ends are the extension's |
+| Tab worker ⇄ model worker | a port the frame hands over (`client`) | to the model: `load`, `run`, `cancel`, `priority`, `ping`; from it: `ready`, `failed`, `result`, `error`, `pong` | Nothing more: both ends are the extension's |
 | Test copy only | `window.postMessage`, `musicless: "debug"` | `state`, `sessions`, `dump`, answered with `debug-reply` | Added by `tests/harness.mjs`; not in the release |
 
 ## Security
@@ -252,10 +350,17 @@ checked for shape and size before anything acts on them, and the in-player
 controls ignore clicks a script fakes. The most a page can do with forged
 messages is make a video fail closed, for example by saying its stream closed.
 In Firefox it can also make the capture script reload the page, or not reload
-it once Musicless is gone (`alive`), which the page can do itself. It cannot
-make the music play while Musicless is on (the original track is silenced in
-the content script's world, which the page cannot reach), get around the
-separation, or reach the hidden frame and its workers (see the token above).
+it once Musicless is gone (`alive`), which the page can do itself. In Chrome
+and Firefox it cannot make the music play while Musicless is on (the original
+track is silenced in the content script's world, which the page cannot reach),
+get around the separation, or reach the hidden frame and its workers (see the
+token above). In Safari, silencing the original track relies on native
+`video.muted = true` paired with `safari-silence.js` in the page world because
+WebKit does not route `MediaSource` audio through `createMediaElementSource()`;
+a hostile page script could therefore unmute the `<video>` briefly (until the
+next content-script tick re-asserts native mute) or spoof
+`dataset.musiclessUserMuted`. The hidden frame and workers remain unreachable
+to the page.
 In Firefox the page can also reach the leash Musicless leaves on each video it
 routes, and the mark on a video it holds (Browser quirks): with them it can at
 most silence that video, or play it.
