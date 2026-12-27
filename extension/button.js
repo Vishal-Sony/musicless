@@ -39,8 +39,8 @@ const STATES = {
 const WAITS = new Set(["starting", "buffering"]);
 // The keyboard shortcut (main.js), shown in the tooltip as YouTube shows its own
 // (a key in a box after the label).
-const SHORTCUT = "Alt+Shift+M";
-const SHORTCUT_KEYS = /Mac/.test(navigator.platform) ? "⌥⇧M" : SHORTCUT;
+const SHORTCUT = "Alt+M";
+const SHORTCUT_KEYS = /Mac/.test(navigator.platform) ? "⌥M" : SHORTCUT;
 // A hold shorter than this shows nothing (a short one after a stall would only flicker).
 const NOTICE_DELAY_MS = 400;
 // The words come with the spinner while a video starts, when nobody knows yet

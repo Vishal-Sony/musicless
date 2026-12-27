@@ -182,7 +182,7 @@ function start() {
     // The letter M, or the M key where it gives no Latin letter (Option on a Mac, Arabic).
     const m = /^m$/i.test(event.key) || (!/^[a-z]$/i.test(event.key) && event.code === "KeyM");
     if (!event.isTrusted || event.defaultPrevented || event.isComposing || event.repeat || typing() || !m ||
-      !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
+      !event.altKey || event.shiftKey || event.ctrlKey || event.metaKey) return;
     const current = shortcutTarget();
     if (!current) return;
     event.preventDefault();

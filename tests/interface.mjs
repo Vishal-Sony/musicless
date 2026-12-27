@@ -490,7 +490,7 @@ try {
       ui.control.flash();
       return { title: ui.control.el.title, tipHidden: ui.control.tip.hidden, bezel: !!document.querySelector(".musicless-bezel") };
     });
-    assert.match(state.title, /^Remove music \(⁦(Alt\+Shift\+M|⌥⇧M)⁩\)$/);
+    assert.match(state.title, /^Remove music \(⁦(Alt\+M|⌥M)⁩\)$/);
     assert(state.tipHidden && !state.bezel);
     await playerUI(page);
     const watch = await page.evaluate(() => {
@@ -560,19 +560,24 @@ try {
     }
   });
 
-  await step("Alt+Shift+M toggles the visible video, but not while typing", async () => {
+  await step("Alt+M toggles the visible video, but not while typing", async () => {
     await setSettings(browser, extensionId, { consented: true, autoStart: false });
     const videoPage = await newPage(browser);
     const shortcut = async () => {
-      await videoPage.keyboard.down("Alt"); await videoPage.keyboard.down("Shift");
+      await videoPage.keyboard.down("Alt");
       await videoPage.keyboard.press("KeyM");
-      await videoPage.keyboard.up("Shift"); await videoPage.keyboard.up("Alt");
+      await videoPage.keyboard.up("Alt");
     };
     try {
       await videoPage.goto(playerURL);
       await bringToFront(videoPage);
       await videoPage.waitForFunction(() => window.playerReady === true);
       await waitFor(videoPage, s => s.status === "off", { label: "default off" });
+      assert.equal(await videoPage.$eval(".musicless-btn", el => el.getAttribute("aria-keyshortcuts")), "Alt+M");
+      await videoPage.keyboard.down("Shift");
+      await shortcut();
+      await videoPage.keyboard.up("Shift");
+      assert.equal((await frameState(videoPage)).on, false, "an extra modifier leaves the video alone");
       await shortcut();
       assert(await videoPage.$('.musicless-bezel[data-on="true"]'), "the struck note flashes in the middle");
       await waitFor(videoPage, s => s.on, { label: "shortcut on" });
