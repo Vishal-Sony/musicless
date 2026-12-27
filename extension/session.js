@@ -19,8 +19,10 @@ import { PlaybackIntent } from "./playback-intent.js";
 import { scriptsRunSlowly } from "./script-speed.js";
 import { StretchedPlayback } from "./stretch.js";
 
-const AHEAD = 6; // chunks kept ready ahead of the playhead
-const BEHIND = 2;
+// Chunks kept ready ahead of the playhead, and kept behind it for going back:
+// at most AHEAD + BEHIND + 2 chunks of 4 MiB each.
+const AHEAD = 4;
+const BEHIND = 4;
 const TICK_MS = 250;
 const DRIFT_LIMIT = 0.045; // re-anchor at once beyond this
 const DRIFT_STEADY = 0.015; // or when every reading of the last 2 s is this far off the same way

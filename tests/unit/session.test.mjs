@@ -173,6 +173,25 @@ function chunk(k, validFrom = grid.chunkStart(k)) {
   return { type: "chunk", k, validFrom, cut: Infinity, print: 100 + k, left: samples, right: samples, timing: {} };
 }
 
+test("a jump four chunks ahead and back can use the audio already prepared", () => {
+  const { session, video, engine } = sessionSandbox({ video: { currentTime: 15 } });
+  const fill = () => {
+    for (const { k } of engine.wants().at(-1).chunks) engine.deliver({ ...chunk(k), streamId: session.workerId });
+  };
+  const jump = (time) => {
+    video.currentTime = time;
+    video.dispatchEvent(new Event("seeking"));
+    video.dispatchEvent(new Event("seeked"));
+    session.tick();
+    assert.equal(session.intent.held, false, `no new wait at ${time} s`);
+  };
+  fill();
+  jump(68);
+  fill();
+  assert.ok(session.chunks.size <= 10);
+  jump(16);
+});
+
 test("a closed stream for the source still playing holds the video, then fails closed", () => {
   const { session, capture, advance } = sessionSandbox();
   assert.equal(session.attached, true);
